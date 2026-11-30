@@ -13,6 +13,7 @@
 #include <memory>
 #include <mutex>
 #include <queue>
+#include <string>
 #include <utility>
 #include <vector>
 
@@ -47,6 +48,25 @@ HRESULT EnumerateEncoders(IMFActivate*** activates, UINT32* count) {
   return MFTEnumEx(MFT_CATEGORY_VIDEO_ENCODER,
                    MFT_ENUM_FLAG_HARDWARE | MFT_ENUM_FLAG_SORTANDFILTER, &input,
                    &output, activates, count);
+}
+
+std::string QueryGpuAdapterFingerprint() {
+  std::string fp;
+  for (DWORD i = 0; i < 32; ++i) {
+    DISPLAY_DEVICEW dd{};
+    dd.cb = sizeof(dd);
+    if (!EnumDisplayDevicesW(nullptr, i, &dd, 0)) break;
+    if (dd.StateFlags & DISPLAY_DEVICE_MIRRORING_DRIVER) continue;
+    if (!(dd.StateFlags & DISPLAY_DEVICE_ACTIVE)) continue;
+    char buf[512]{};
+    int n = WideCharToMultiByte(CP_UTF8, 0, dd.DeviceID, -1, buf, sizeof(buf),
+                                nullptr, nullptr);
+    if (n > 1) {
+      if (!fp.empty()) fp.push_back(';');
+      fp.append(buf, static_cast<size_t>(n - 1));
+    }
+  }
+  return fp;
 }
 
 int EffectiveTargetBitrate(const MediaCodecConfig& config) {
@@ -596,6 +616,11 @@ class WmfAv1Encoder::Impl {
   EncoderSampleClock sample_clock_;
   std::vector<uint8_t> sequence_header_;
   std::unique_ptr<SvtAv1Encoder> fallback_;
+  int hw_recoveries_in_window_ = 0;
+  std::chrono::steady_clock::time_point hw_recovery_window_start_{};
+  std::chrono::steady_clock::time_point fallback_since_{};
+  int fallback_width_ = 0;
+  int fallback_height_ = 0;
 };
 
 WmfAv1Encoder::WmfAv1Encoder(std::shared_ptr<SystemClock> clock)
@@ -603,9 +628,26 @@ WmfAv1Encoder::WmfAv1Encoder(std::shared_ptr<SystemClock> clock)
 WmfAv1Encoder::~WmfAv1Encoder() = default;
 
 bool WmfAv1Encoder::IsSupported() {
+  static std::mutex cache_mutex;
+  static std::string cached_fp;
+  static bool cached_valid = false;
+  static bool cached_supported = false;
+  static std::chrono::steady_clock::time_point cached_at{};
+
+  const std::string fp = QueryGpuAdapterFingerprint();
+  const auto now = std::chrono::steady_clock::now();
+  {
+    std::lock_guard<std::mutex> lock(cache_mutex);
+    const auto ttl =
+        cached_supported ? std::chrono::seconds(300) : std::chrono::seconds(10);
+    if (cached_valid && cached_fp == fp && (now - cached_at) < ttl) {
+      return cached_supported;
+    }
+  }
+
   wmf::CodecThread worker;
   if (FAILED(worker.Status())) return false;
-  return worker.Call([] {
+  const bool supported = worker.Call([] {
     IMFActivate** activations = nullptr;
     UINT32 count = 0;
     const HRESULT hr = EnumerateEncoders(&activations, &count);
@@ -613,6 +655,14 @@ bool WmfAv1Encoder::IsSupported() {
     CoTaskMemFree(activations);
     return SUCCEEDED(hr) && count > 0;
   });
+  {
+    std::lock_guard<std::mutex> lock(cache_mutex);
+    cached_fp = fp;
+    cached_supported = supported;
+    cached_at = std::chrono::steady_clock::now();
+    cached_valid = true;
+  }
+  return supported;
 }
 
 int WmfAv1Encoder::Init(const MediaCodecConfig& config) {
@@ -625,7 +675,20 @@ int WmfAv1Encoder::Init(const MediaCodecConfig& config) {
     const int target_bps = EffectiveTargetBitrate(config);
     impl_->config_.init_bitrate = target_bps;
     impl_->config_.average_bitrate = target_bps;
-    impl_->initialized_ = SUCCEEDED(impl_->Initialize());
+    impl_->hw_recoveries_in_window_ = 0;
+    impl_->hw_recovery_window_start_ = {};
+    impl_->fallback_since_ = {};
+    impl_->fallback_width_ = 0;
+    impl_->fallback_height_ = 0;
+    HRESULT hr = impl_->Initialize();
+    if (FAILED(hr)) {
+      LOG_WARN(
+          "Media Foundation hardware AV1 init failed (0x{:08x}); retrying once",
+          static_cast<uint32_t>(hr));
+      ::Sleep(50);
+      hr = impl_->Initialize();
+    }
+    impl_->initialized_ = SUCCEEDED(hr);
     return impl_->initialized_ ? 0 : -1;
   });
 }
@@ -639,12 +702,48 @@ int WmfAv1Encoder::Encode(const RawFrame& raw,
   std::vector<EncodedFrame> frames;
   const int result = impl_->worker_.Call([&] {
     if (!impl_->initialized_) return -1;
+    constexpr int kMaxHwRecoveriesPerWindow = 3;
+    constexpr auto kHwRecoveryWindow = std::chrono::seconds(60);
+    constexpr auto kFallbackRetryCooldown = std::chrono::seconds(60);
+
     if (!impl_->fallback_) {
-      const HRESULT hr = impl_->EncodeHardware(raw, frames);
+      HRESULT hr = impl_->EncodeHardware(raw, frames);
       if (SUCCEEDED(hr)) return 0;
+
+      const auto now = std::chrono::steady_clock::now();
+      if (impl_->hw_recovery_window_start_ ==
+              std::chrono::steady_clock::time_point{} ||
+          now - impl_->hw_recovery_window_start_ >= kHwRecoveryWindow) {
+        impl_->hw_recovery_window_start_ = now;
+        impl_->hw_recoveries_in_window_ = 0;
+      }
+      if (impl_->hw_recoveries_in_window_ < kMaxHwRecoveriesPerWindow) {
+        ++impl_->hw_recoveries_in_window_;
+        LOG_WARN(
+            "Media Foundation hardware AV1 transient failure (0x{:08x}); "
+            "re-initializing hardware MFT ({}/{})",
+            static_cast<uint32_t>(hr), impl_->hw_recoveries_in_window_,
+            kMaxHwRecoveriesPerWindow);
+        impl_->config_.init_width = static_cast<int>(raw.Width());
+        impl_->config_.init_height = static_cast<int>(raw.Height());
+        const HRESULT reinit_hr = impl_->Initialize();
+        if (SUCCEEDED(reinit_hr)) {
+          impl_->force_idr_ = true;
+          frames.clear();
+          const HRESULT retry_hr = impl_->EncodeHardware(raw, frames);
+          if (SUCCEEDED(retry_hr)) {
+            LOG_INFO("Media Foundation hardware AV1 encoder recovered cleanly");
+            return 0;
+          }
+          hr = retry_hr;
+        } else {
+          hr = reinit_hr;
+        }
+      }
+
       LOG_WARN(
           "Media Foundation hardware AV1 encoding failed (0x{:08x}); using "
-          "SVT-AV1",
+          "SVT-AV1 (will retry hardware on resolution change or after 60s)",
           static_cast<uint32_t>(hr));
       impl_->Reset();
       impl_->fallback_ = std::make_unique<SvtAv1Encoder>(impl_->clock_);
@@ -657,6 +756,37 @@ int WmfAv1Encoder::Encode(const RawFrame& raw,
         return -1;
       }
       impl_->fallback_->SetTargetFrameRate(impl_->input_frame_rate_);
+      impl_->fallback_since_ = std::chrono::steady_clock::now();
+      impl_->fallback_width_ = static_cast<int>(raw.Width());
+      impl_->fallback_height_ = static_cast<int>(raw.Height());
+    } else {
+      const auto now = std::chrono::steady_clock::now();
+      const bool res_changed =
+          static_cast<int>(raw.Width()) != impl_->fallback_width_ ||
+          static_cast<int>(raw.Height()) != impl_->fallback_height_;
+      if (res_changed || now - impl_->fallback_since_ >= kFallbackRetryCooldown) {
+        impl_->fallback_since_ = now;
+        impl_->fallback_width_ = static_cast<int>(raw.Width());
+        impl_->fallback_height_ = static_cast<int>(raw.Height());
+        impl_->config_.init_width = static_cast<int>(raw.Width());
+        impl_->config_.init_height = static_cast<int>(raw.Height());
+        if (SUCCEEDED(impl_->Initialize())) {
+          impl_->force_idr_ = true;
+          frames.clear();
+          if (SUCCEEDED(impl_->EncodeHardware(raw, frames)) && !frames.empty()) {
+            impl_->fallback_.reset();
+            impl_->hw_recoveries_in_window_ = 0;
+            impl_->hw_recovery_window_start_ = now;
+            LOG_INFO(
+                "Media Foundation hardware AV1 encoder restored from SVT-AV1 "
+                "fallback ({}x{})",
+                raw.Width(), raw.Height());
+            return 0;
+          }
+          impl_->Reset();
+        }
+        frames.clear();
+      }
     }
     return impl_->fallback_->Encode(raw, [&](const EncodedFrame& frame) {
       frames.push_back(frame);
