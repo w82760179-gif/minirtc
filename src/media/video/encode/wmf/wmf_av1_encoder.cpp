@@ -66,6 +66,32 @@ int ComputePeakBitrate(int target_bps, int max_bps) {
   return static_cast<int>(std::max<int64_t>(target_bps, clamped));
 }
 
+int ComputeHardwareMeanBitrate(int target_bps, int max_bps, int cfg_fps,
+                               int effective_fps, bool peak_constrained_vbr) {
+  const int base = ClampEncoderTargetBitrate(target_bps, max_bps);
+  if (base <= 0) return base;
+  // Idle or sparse desktop (<15 fps) needs no boost; keeping 1.0x prevents a
+  // bitrate burst on the first frames when motion resumes from a static screen.
+  if (effective_fps < 15) return base;
+  const int safe_cfg_fps = std::clamp(cfg_fps, 1, 240);
+  const int clamped_fps =
+      std::clamp(effective_fps, 20, std::max(20, safe_cfg_fps));
+  // Hardware AV1 MFT (Intel Arc / QSV) budgets bits per frame from
+  // MeanBitRate / MF_MT_FRAME_RATE (ignoring IMFSample timestamps) and
+  // PeakConstrainedVBR additionally undershoots MeanBitRate by ~25-30%.
+  // Compensate both (bounded at 3.25x and capped by max_bps); MiniRTC's
+  // EncoderBitrateAdjuster remains active as a closed-loop upper guard.
+  const double fps_scale =
+      std::clamp(static_cast<double>(safe_cfg_fps) / clamped_fps, 1.0, 3.0);
+  const double vbr_gain = peak_constrained_vbr ? 1.25 : 1.0;
+  const double total_scale = std::min(fps_scale * vbr_gain, 3.25);
+  const int64_t scaled = static_cast<int64_t>(
+      std::llround(static_cast<double>(base) * total_scale));
+  const int64_t ceiling = max_bps > 0 ? std::max<int64_t>(base, max_bps)
+                                      : std::numeric_limits<int>::max();
+  return static_cast<int>(std::clamp<int64_t>(scaled, base, ceiling));
+}
+
 ULONG SelectQualityVsSpeed(const MediaCodecConfig& config,
                            bool speed_priority = false) {
   if (speed_priority ||
@@ -170,6 +196,11 @@ class WmfAv1Encoder::Impl {
     sequence_ = 0;
     peak_constrained_vbr_ = false;
     applied_bitrate_ = 0;
+    applied_hw_bitrate_ = 0;
+    effective_fps_ = 0;
+    last_hw_input_us_ = -1;
+    fast_frame_streak_ = 0;
+    active_frame_streak_ = 0;
     missed_idr_frames_ = 0;
     force_idr_ = true;
     sample_clock_.Reset();
@@ -249,14 +280,9 @@ class WmfAv1Encoder::Impl {
     hr = encoder_->SetInputType(input_id_, input.Get(), 0);
     if (FAILED(hr)) return hr;
 
-    hr = SetUint(api_.Get(), CODECAPI_AVEncCommonMeanBitRate,
-                 config_.init_bitrate);
+    effective_fps_ = 0;
+    hr = ApplyHardwareBitrate(/*force=*/true);
     if (FAILED(hr)) return hr;
-    applied_bitrate_ = config_.init_bitrate;
-    if (peak_constrained_vbr_) {
-      SetUint(api_.Get(), CODECAPI_AVEncCommonMaxBitRate,
-              ComputePeakBitrate(config_.init_bitrate, config_.max_bitrate));
-    }
 
     hr = encoder_->ProcessMessage(MFT_MESSAGE_NOTIFY_BEGIN_STREAMING, 0);
     if (FAILED(hr)) return hr;
@@ -374,9 +400,14 @@ class WmfAv1Encoder::Impl {
       if (FAILED(hr)) return hr;
     }
 
+    const int64_t fallback_us = clock_->CurrentTimeUs();
+    UpdateHardwareCadenceGuard(raw.CapturedTimestamp() > 0
+                                   ? raw.CapturedTimestamp()
+                                   : fallback_us);
+
     ComPtr<IMFSample> input;
     const auto timing = sample_clock_.Next(
-        raw.CapturedTimestamp(), clock_->CurrentTimeUs(), input_frame_rate_);
+        raw.CapturedTimestamp(), fallback_us, input_frame_rate_);
     size_t input_size = 0;
     GetNv12FrameSize(raw.Width(), raw.Height(), &input_size);
     HRESULT hr = wmf::CreateSample(raw.Buffer(), input_size, timing.time_100ns,
@@ -487,7 +518,76 @@ class WmfAv1Encoder::Impl {
   bool force_idr_ = true;
   bool reconfigure_ = false;
   bool initialized_ = false;
+  HRESULT ApplyHardwareBitrate(bool force = false) {
+    if (!api_) return E_POINTER;
+    const int hw_mean = ComputeHardwareMeanBitrate(
+        config_.init_bitrate, config_.max_bitrate, config_.max_frame_rate,
+        effective_fps_, peak_constrained_vbr_);
+    if (!force && hw_mean == applied_hw_bitrate_) {
+      applied_bitrate_ = config_.init_bitrate;
+      return S_OK;
+    }
+    const HRESULT hr =
+        SetUint(api_.Get(), CODECAPI_AVEncCommonMeanBitRate, hw_mean);
+    if (peak_constrained_vbr_) {
+      SetUint(api_.Get(), CODECAPI_AVEncCommonMaxBitRate,
+              ComputePeakBitrate(hw_mean, config_.max_bitrate));
+    }
+    if (hr == S_OK) {
+      applied_bitrate_ = config_.init_bitrate;
+      applied_hw_bitrate_ = hw_mean;
+    }
+    return hr;
+  }
+
+  void UpdateHardwareCadenceGuard(int64_t now_us) {
+    if (last_hw_input_us_ > 0 && now_us > last_hw_input_us_) {
+      const int64_t dt_us = now_us - last_hw_input_us_;
+      if (dt_us > 200'000) {
+        fast_frame_streak_ = 0;
+        active_frame_streak_ = 0;
+        if (effective_fps_ != 0) {
+          effective_fps_ = 0;
+          ApplyHardwareBitrate();
+        }
+      } else {
+        const int inst_fps = static_cast<int>(
+            std::clamp<int64_t>(1'000'000 / dt_us, 1, config_.max_frame_rate));
+        if (effective_fps_ == 0) {
+          if (inst_fps >= 15) {
+            if (++active_frame_streak_ >= 4) {
+              active_frame_streak_ = 0;
+              effective_fps_ = config_.max_frame_rate;
+              ApplyHardwareBitrate();
+            }
+          } else {
+            active_frame_streak_ = 0;
+          }
+        } else if (effective_fps_ < config_.max_frame_rate &&
+                   inst_fps >
+                       effective_fps_ + std::max(10, effective_fps_ / 4)) {
+          if (++fast_frame_streak_ >= 2) {
+            fast_frame_streak_ = 0;
+            effective_fps_ = std::min(config_.max_frame_rate, inst_fps);
+            ApplyHardwareBitrate();
+          }
+        } else {
+          fast_frame_streak_ = 0;
+        }
+      }
+    } else if (last_hw_input_us_ > 0 && now_us <= last_hw_input_us_) {
+      fast_frame_streak_ = 0;
+      active_frame_streak_ = 0;
+    }
+    last_hw_input_us_ = now_us;
+  }
+
   int applied_bitrate_ = 0;
+  int applied_hw_bitrate_ = 0;
+  int effective_fps_ = 0;
+  int64_t last_hw_input_us_ = -1;
+  int fast_frame_streak_ = 0;
+  int active_frame_streak_ = 0;
   ULONG applied_qvs_ = 25;
   bool speed_priority_ = false;
   int missed_idr_frames_ = 0;
@@ -588,21 +688,15 @@ int WmfAv1Encoder::SetTargetBitrate(int bitrate) {
       return result;
     }
     if (!impl_->api_) return -1;
-    const HRESULT hr =
-        SetUint(impl_->api_.Get(), CODECAPI_AVEncCommonMeanBitRate, bitrate);
-    if (impl_->peak_constrained_vbr_) {
-      SetUint(impl_->api_.Get(), CODECAPI_AVEncCommonMaxBitRate,
-              ComputePeakBitrate(bitrate, impl_->config_.max_bitrate));
-    }
-    if (hr == S_OK) {
-      impl_->applied_bitrate_ = bitrate;
-    } else if (impl_->applied_bitrate_ <= 0 ||
-               std::abs(bitrate - impl_->applied_bitrate_) >=
-                   impl_->applied_bitrate_ / 5) {
-      impl_->reconfigure_ = true;
-    }
     impl_->config_.init_bitrate = bitrate;
     impl_->config_.average_bitrate = bitrate;
+    const HRESULT hr = impl_->ApplyHardwareBitrate();
+    if (hr != S_OK &&
+        (impl_->applied_bitrate_ <= 0 ||
+         std::abs(bitrate - impl_->applied_bitrate_) >=
+             impl_->applied_bitrate_ / 5)) {
+      impl_->reconfigure_ = true;
+    }
     return 0;
   });
 }
@@ -651,10 +745,20 @@ int WmfAv1Encoder::SetInputFrameRate(int frame_rate) {
   return impl_->worker_.Call([&] {
     if (!impl_->initialized_) return -1;
     const int fps = std::min(frame_rate, impl_->config_.max_frame_rate);
-    if (fps == impl_->input_frame_rate_) return 0;
-    if (impl_->fallback_ && impl_->fallback_->SetTargetFrameRate(fps) != 0)
+    const int next_effective = fps >= 15 ? fps : 0;
+    if (fps == impl_->input_frame_rate_ &&
+        next_effective == impl_->effective_fps_)
+      return 0;
+    if (impl_->fallback_ && fps != impl_->input_frame_rate_ &&
+        impl_->fallback_->SetTargetFrameRate(fps) != 0)
       return -1;
     impl_->input_frame_rate_ = fps;
+    if (!impl_->fallback_) {
+      impl_->effective_fps_ = next_effective;
+      impl_->fast_frame_streak_ = 0;
+      impl_->active_frame_streak_ = 0;
+      if (impl_->api_) impl_->ApplyHardwareBitrate();
+    }
     return 0;
   });
 }
