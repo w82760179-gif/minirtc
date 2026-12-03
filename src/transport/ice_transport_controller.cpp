@@ -42,6 +42,10 @@ constexpr int64_t kQueueDelayWindowMs = 1000;
 // while still absorbing normal arrival jitter.
 constexpr int kMaxDecodeBacklog = 2;
 constexpr int64_t kRelayPacerBurstIntervalMs = 5;
+// Desktop screen streams send large high-FPS frames over Wi-Fi; a 40 ms
+// direct burst interval dumps up to 63 KB back-to-back and causes
+// tail-drop packet loss on wireless LANs. Match relay's 5 ms micro-pacing.
+constexpr int64_t kDesktopPacerBurstIntervalMs = 5;
 // Limit regular keyframe bytes independently of the pacer's queue draining.
 constexpr int64_t kDesktopKeyFrameBudgetMs = 180;
 // Only the initial keyframe may borrow extra queue time. Admission pauses
@@ -192,8 +196,12 @@ void IceTransportController::Create(bool offer_peer, std::string remote_user_id,
       media_config_.video_content_type == MiniRtcVideoContentType::ScreenContent,
       disable_receiver_padding_probing_);
   paced_sender_->SetPacingRates(DataRate::BitsPerSec(300000), DataRate::Zero());
+  const bool smooth_desktop_pacing =
+      media_config_.video_content_type == MiniRtcVideoContentType::ScreenContent;
   paced_sender_->SetSendBurstInterval(TimeDelta::Millis(
-      relay_path_state == 1 ? kRelayPacerBurstIntervalMs : 40));
+      relay_path_state == 1
+          ? kRelayPacerBurstIntervalMs
+          : (smooth_desktop_pacing ? kDesktopPacerBurstIntervalMs : 40)));
   paced_sender_->SetQueueTimeLimit(TimeDelta::Millis(
       media_config_.video_content_type == MiniRtcVideoContentType::ScreenContent
           ? kDesktopPacerQueueLimitMs
@@ -2478,8 +2486,13 @@ void IceTransportController::SetRelayPath(bool relay_path) {
     const auto now = webrtc_clock_->CurrentTime();
     if (paced_sender_) {
       paced_sender_->PauseProbingUntil(now);
+      const bool smooth_desktop_pacing =
+          media_config_.video_content_type ==
+          MiniRtcVideoContentType::ScreenContent;
       paced_sender_->SetSendBurstInterval(TimeDelta::Millis(
-          relay_path ? kRelayPacerBurstIntervalMs : 40));
+          relay_path
+              ? kRelayPacerBurstIntervalMs
+              : (smooth_desktop_pacing ? kDesktopPacerBurstIntervalMs : 40)));
     }
     PostUpdates(controller_->SetRelayPath(relay_path, now, true));
   });

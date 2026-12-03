@@ -99,10 +99,19 @@ int ComputeHardwareMeanBitrate(int target_bps, int max_bps, int cfg_fps,
   // Hardware AV1 MFT (Intel Arc / QSV) budgets bits per frame from
   // MeanBitRate / MF_MT_FRAME_RATE (ignoring IMFSample timestamps) and
   // PeakConstrainedVBR additionally undershoots MeanBitRate by ~25-30%.
-  // Compensate both (bounded at 3.25x and capped by max_bps); MiniRTC's
-  // EncoderBitrateAdjuster remains active as a closed-loop upper guard.
-  const double fps_scale =
-      std::clamp(static_cast<double>(safe_cfg_fps) / clamped_fps, 1.0, 3.0);
+  // Full fps compensation (up to 3.0x, total 3.25x) is needed on relay-capped
+  // links (<= 5 Mbps), while on high-bitrate P2P links (> 5 Mbps) multiplying
+  // up into the 30 Mbps ceiling causes multi-frame overshoot bursts on Wi-Fi
+  // when motion resumes. Taper max_fps_scale smoothly from 3.0 at 5 Mbps down
+  // to 1.0 at >= 10 Mbps while preserving the 1.25x PeakConstrainedVBR gain.
+  double max_fps_scale = 3.0;
+  if (base > 5'000'000) {
+    const double t = std::clamp(
+        static_cast<double>(base - 5'000'000) / 5'000'000.0, 0.0, 1.0);
+    max_fps_scale = 3.0 - t * 2.0;
+  }
+  const double fps_scale = std::clamp(
+      static_cast<double>(safe_cfg_fps) / clamped_fps, 1.0, max_fps_scale);
   const double vbr_gain = peak_constrained_vbr ? 1.25 : 1.0;
   const double total_scale = std::min(fps_scale * vbr_gain, 3.25);
   const int64_t scaled = static_cast<int64_t>(
@@ -218,7 +227,9 @@ class WmfAv1Encoder::Impl {
     applied_bitrate_ = 0;
     applied_hw_bitrate_ = 0;
     effective_fps_ = 0;
+    recent_inst_fps_ = 0;
     last_hw_input_us_ = -1;
+    last_hw_input_clock_us_ = -1;
     fast_frame_streak_ = 0;
     active_frame_streak_ = 0;
     missed_idr_frames_ = 0;
@@ -421,9 +432,9 @@ class WmfAv1Encoder::Impl {
     }
 
     const int64_t fallback_us = clock_->CurrentTimeUs();
-    UpdateHardwareCadenceGuard(raw.CapturedTimestamp() > 0
-                                   ? raw.CapturedTimestamp()
-                                   : fallback_us);
+    UpdateHardwareCadenceGuard(
+        raw.CapturedTimestamp() > 0 ? raw.CapturedTimestamp() : fallback_us,
+        fallback_us);
 
     ComPtr<IMFSample> input;
     const auto timing = sample_clock_.Next(
@@ -560,12 +571,13 @@ class WmfAv1Encoder::Impl {
     return hr;
   }
 
-  void UpdateHardwareCadenceGuard(int64_t now_us) {
+  void UpdateHardwareCadenceGuard(int64_t now_us, int64_t clock_us) {
     if (last_hw_input_us_ > 0 && now_us > last_hw_input_us_) {
       const int64_t dt_us = now_us - last_hw_input_us_;
       if (dt_us > 200'000) {
         fast_frame_streak_ = 0;
         active_frame_streak_ = 0;
+        recent_inst_fps_ = 0;
         if (effective_fps_ != 0) {
           effective_fps_ = 0;
           ApplyHardwareBitrate();
@@ -573,6 +585,9 @@ class WmfAv1Encoder::Impl {
       } else {
         const int inst_fps = static_cast<int>(
             std::clamp<int64_t>(1'000'000 / dt_us, 1, config_.max_frame_rate));
+        recent_inst_fps_ = recent_inst_fps_ > 0
+                               ? (recent_inst_fps_ + inst_fps + 1) / 2
+                               : inst_fps;
         if (effective_fps_ == 0) {
           if (inst_fps >= 15) {
             if (++active_frame_streak_ >= 4) {
@@ -586,7 +601,7 @@ class WmfAv1Encoder::Impl {
         } else if (effective_fps_ < config_.max_frame_rate &&
                    inst_fps >
                        effective_fps_ + std::max(10, effective_fps_ / 4)) {
-          if (++fast_frame_streak_ >= 2) {
+          if (++fast_frame_streak_ >= 1) {
             fast_frame_streak_ = 0;
             effective_fps_ = std::min(config_.max_frame_rate, inst_fps);
             ApplyHardwareBitrate();
@@ -600,12 +615,15 @@ class WmfAv1Encoder::Impl {
       active_frame_streak_ = 0;
     }
     last_hw_input_us_ = now_us;
+    last_hw_input_clock_us_ = clock_us;
   }
 
   int applied_bitrate_ = 0;
   int applied_hw_bitrate_ = 0;
   int effective_fps_ = 0;
+  int recent_inst_fps_ = 0;
   int64_t last_hw_input_us_ = -1;
+  int64_t last_hw_input_clock_us_ = -1;
   int fast_frame_streak_ = 0;
   int active_frame_streak_ = 0;
   ULONG applied_qvs_ = 25;
@@ -875,7 +893,16 @@ int WmfAv1Encoder::SetInputFrameRate(int frame_rate) {
   return impl_->worker_.Call([&] {
     if (!impl_->initialized_) return -1;
     const int fps = std::min(frame_rate, impl_->config_.max_frame_rate);
-    const int next_effective = fps >= 15 ? fps : 0;
+    const int64_t now_us = impl_->clock_->CurrentTimeUs();
+    const bool actively_streaming =
+        impl_->last_hw_input_clock_us_ > 0 &&
+        now_us >= impl_->last_hw_input_clock_us_ &&
+        (now_us - impl_->last_hw_input_clock_us_) <= 150'000;
+    const int guarded_fps =
+        (!impl_->fallback_ && actively_streaming && impl_->recent_inst_fps_ > fps)
+            ? std::min(impl_->config_.max_frame_rate, impl_->recent_inst_fps_)
+            : fps;
+    const int next_effective = guarded_fps >= 15 ? guarded_fps : 0;
     if (fps == impl_->input_frame_rate_ &&
         next_effective == impl_->effective_fps_)
       return 0;
