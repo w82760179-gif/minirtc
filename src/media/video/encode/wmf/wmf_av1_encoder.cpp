@@ -601,7 +601,7 @@ class WmfAv1Encoder::Impl {
         } else if (effective_fps_ < config_.max_frame_rate &&
                    inst_fps >
                        effective_fps_ + std::max(10, effective_fps_ / 4)) {
-          if (++fast_frame_streak_ >= 1) {
+          if (++fast_frame_streak_ >= 2) {
             fast_frame_streak_ = 0;
             effective_fps_ = std::min(config_.max_frame_rate, inst_fps);
             ApplyHardwareBitrate();
@@ -898,8 +898,14 @@ int WmfAv1Encoder::SetInputFrameRate(int frame_rate) {
         impl_->last_hw_input_clock_us_ > 0 &&
         now_us >= impl_->last_hw_input_clock_us_ &&
         (now_us - impl_->last_hw_input_clock_us_) <= 150'000;
+    // Only guard downward input-fps overwrites on high-bitrate P2P links
+    // (> 5 Mbps); keep relay-capped links (<= 5 Mbps) on the proven v1.9.6
+    // cadence curve.
+    const bool guard_high_bitrate_cadence =
+        !impl_->fallback_ && impl_->config_.init_bitrate > 5'000'000 &&
+        actively_streaming && impl_->recent_inst_fps_ > fps;
     const int guarded_fps =
-        (!impl_->fallback_ && actively_streaming && impl_->recent_inst_fps_ > fps)
+        guard_high_bitrate_cadence
             ? std::min(impl_->config_.max_frame_rate, impl_->recent_inst_fps_)
             : fps;
     const int next_effective = guarded_fps >= 15 ? guarded_fps : 0;
