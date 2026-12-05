@@ -3139,19 +3139,52 @@ int IceTransportController::UpdateVideoSettings(
     config.video_degradation_preference = preference;
     ResolutionAdapter adapter(quality, frame_rate, config.video_content_type,
                               preference);
+    int video_stream_count = 0;
+    for (const auto& [_, context] : self->stream_senders_) {
+      if (context && context->type == StreamType::kVideo && context->codec) {
+        ++video_stream_count;
+      }
+    }
+    const int64_t transport_bitrate_bps =
+        self->video_transport_bitrate_bps_.load();
+    const int64_t transport_stream_bitrate =
+        transport_bitrate_bps > 0
+            ? transport_bitrate_bps / std::max(1, video_stream_count)
+            : 0;
     for (auto& [name, context] : self->stream_senders_) {
       if (!context || context->type != StreamType::kVideo || !context->codec)
         continue;
-      config.init_width = context->target_width.value_or(config.init_width);
-      config.init_height = context->target_height.value_or(config.init_height);
-      config.init_bitrate =
-          context->applied_target_bitrate.value_or(MINIRTC_INIT_BITRATE);
-      if (context->source_width > 0 && context->source_height > 0) {
-        adapter.GetResolution(config.init_bitrate, context->source_width,
-                              context->source_height, &config.init_width,
-                              &config.init_height);
+      auto stream_config = config;
+      stream_config.init_width =
+          context->target_width.value_or(stream_config.init_width);
+      stream_config.init_height =
+          context->target_height.value_or(stream_config.init_height);
+      int64_t initial_bitrate = MINIRTC_INIT_BITRATE;
+      if (context->desired_target_bitrate &&
+          *context->desired_target_bitrate > 0) {
+        initial_bitrate = *context->desired_target_bitrate;
+      } else if (context->applied_target_bitrate &&
+                 *context->applied_target_bitrate > 0) {
+        initial_bitrate = *context->applied_target_bitrate;
+      } else if (transport_stream_bitrate > 0) {
+        initial_bitrate = transport_stream_bitrate;
       }
-      encoders.push_back({name, context, context->codec, config});
+      const int64_t min_bps =
+          stream_config.min_bitrate > 0 ? stream_config.min_bitrate : 1;
+      const int64_t max_bps =
+          stream_config.max_bitrate > 0
+              ? std::max<int64_t>(min_bps, stream_config.max_bitrate)
+              : std::max<int64_t>(min_bps, initial_bitrate);
+      const int clamped_bitrate = static_cast<int>(
+          std::clamp<int64_t>(initial_bitrate, min_bps, max_bps));
+      stream_config.init_bitrate = clamped_bitrate;
+      stream_config.average_bitrate = clamped_bitrate;
+      if (context->source_width > 0 && context->source_height > 0) {
+        adapter.GetResolution(stream_config.init_bitrate, context->source_width,
+                              context->source_height, &stream_config.init_width,
+                              &stream_config.init_height);
+      }
+      encoders.push_back({name, context, context->codec, stream_config});
     }
     lock.unlock();
     for (auto& prepared : encoders) {
@@ -3187,6 +3220,12 @@ int IceTransportController::UpdateVideoSettings(
     self->media_config_.video_degradation_preference = preference;
     self->video_quality_ = quality;
     self->resolution_adapter_->SetPreferences(quality, frame_rate, preference);
+    struct PendingBitrateFollowup {
+      std::string name;
+      std::shared_ptr<StreamContext> context;
+      std::shared_ptr<MediaCodec> codec;
+    };
+    std::vector<PendingBitrateFollowup> bitrate_followups;
     self->video_frame_cadences_.clear();
     for (auto& prepared : encoders) {
       const auto& name = prepared.name;
@@ -3195,6 +3234,9 @@ int IceTransportController::UpdateVideoSettings(
       context->codec = std::move(prepared.codec);
       ++context->video_settings_generation;
       context->video_rate_control.Reset();
+      context->applied_target_bitrate = prepared.config.init_bitrate;
+      context->video_rate_control.OnEncoderRateApplied(
+          prepared.config.init_bitrate, frame_rate, self->clock_->CurrentTimeMs());
       context->encoding_speed_priority_enabled =
           prepared.speed_priority;
       context->encoding_speed_priority_update_generation.reset();
@@ -3203,7 +3245,14 @@ int IceTransportController::UpdateVideoSettings(
         context->target_width = prepared.width;
         context->target_height = prepared.height;
       }
-      context->bitrate_update_queued = false;
+      if (context->desired_target_bitrate.has_value() &&
+          *context->desired_target_bitrate > 0 &&
+          *context->desired_target_bitrate != prepared.config.init_bitrate) {
+        context->bitrate_update_queued = true;
+        bitrate_followups.push_back({name, context, context->codec});
+      } else {
+        context->bitrate_update_queued = false;
+      }
       context->initial_resolution_recovery = true;
       context->native_resolution_probe_attempted = false;
       context->source_resolution_initialized_ms = self->clock_->CurrentTimeMs();
@@ -3232,6 +3281,10 @@ int IceTransportController::UpdateVideoSettings(
       self->FullIntraRequest(name);
     }
     lock.unlock();
+    for (const auto& followup : bitrate_followups) {
+      self->PostVideoBitrateUpdate(followup.name, followup.context,
+                                   followup.codec);
+    }
     encoders.clear();
     retired_encoders.clear();
     LOG_INFO("Live video settings: quality={}, fps={}, preference={}",
