@@ -339,6 +339,31 @@ int ResolutionAdapter::GetResolution(int target_bitrate, int current_width,
                                    estimated_pixels, fallback_180p, max_pixels,
                                    target_width, target_height));
   if (!built) {
+    // Relax strict-aspect GCD constraint for dimensions such as 1366x768 where
+    // no smaller exact-ratio even pair exists below max_pixels.
+    const int64_t clamped_area =
+        ClampI64(estimated_pixels, static_cast<int64_t>(min_pixels),
+                 static_cast<int64_t>(max_pixels));
+    const double scale = std::sqrt(static_cast<double>(clamped_area) /
+                                   static_cast<double>(source_pixels));
+    int fallback_w =
+        std::max(2, static_cast<int>(std::floor(current_width * scale)) & ~1);
+    int fallback_h =
+        std::max(2, static_cast<int>(std::floor(current_height * scale)) & ~1);
+    while (static_cast<int64_t>(fallback_w) * fallback_h > max_pixels &&
+           (fallback_w > 2 || fallback_h > 2)) {
+      if (fallback_w >= fallback_h && fallback_w > 2) {
+        fallback_w -= 2;
+      } else if (fallback_h > 2) {
+        fallback_h -= 2;
+      }
+    }
+    if (fallback_w >= 2 && fallback_h >= 2 &&
+        static_cast<int64_t>(fallback_w) * fallback_h <= max_pixels) {
+      *target_width = fallback_w;
+      *target_height = fallback_h;
+      return 0;
+    }
     *target_width = -1;
     *target_height = -1;
     return -1;

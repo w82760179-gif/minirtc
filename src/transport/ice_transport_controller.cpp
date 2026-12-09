@@ -94,6 +94,12 @@ IceTransportController::IceTransportController(
   media_config_.video_content_type = video_content_type;
   media_config_.video_degradation_preference =
       video_degradation_preference;
+  if (video_content_type == MiniRtcVideoContentType::ScreenContent) {
+    // Desktop sessions recover packet loss via NACK/PLI/FIR. Periodic
+    // 3000-frame (~50-60s) IDRs saturate relay pacers for 150-290 ms and
+    // drop 12-24 frames every minute.
+    media_config_.key_frame_interval = 36000;
+  }
   SetPeriod(std::chrono::milliseconds(25));
   SetThreadName("IceTransportController");
 }
@@ -1094,14 +1100,33 @@ int IceTransportController::SendVideo(const MiniRtcVideoFrame* video_frame,
         }
       }
       std::optional<int> input_frame_rate;
+      const bool pacer_under_pressure =
+          self->media_config_.video_content_type ==
+              MiniRtcVideoContentType::ScreenContent &&
+          self->paced_sender_ &&
+          (self->paced_sender_->ExpectedQueueTime() >= TimeDelta::Millis(35) ||
+           self->paced_sender_->OldestPacketWaitTime() >= TimeDelta::Millis(45));
       {
         std::unique_lock lock(self->stream_senders_mutex_);
         if (self->video_send_paused_ ||
             context->video_settings_generation != settings_generation) return;
         const int64_t input_time_ms = self->clock_->CurrentTimeMs();
+        const int ceiling_fps = self->media_config_.max_frame_rate;
         context->video_rate_control.OnEncoderInput(input_time_ms);
         input_frame_rate = context->encoder_input_cadence.Observe(
-            input_time_ms, self->media_config_.max_frame_rate);
+            input_time_ms, ceiling_fps);
+        const bool encoder_overshooting =
+            context->video_rate_control.encoder_utilization() > 1.05;
+        if (pacer_under_pressure || encoder_overshooting) {
+          // Do not let congestion-induced frame drops lower the encoder input
+          // cadence hint (which inflates hardware per-frame bitrate budgets).
+          // Lift back to the configured ceiling immediately before pacer
+          // admission rejects frames.
+          if (input_frame_rate ||
+              context->applied_input_frame_rate != ceiling_fps) {
+            input_frame_rate = ceiling_fps;
+          }
+        }
       }
       // Already on the encode queue. Feed cadence even when bitrate stayed
       // unchanged, without posting rate tasks that compete with frame work.
@@ -2494,6 +2519,16 @@ void IceTransportController::SetRelayPath(bool relay_path) {
               ? kRelayPacerBurstIntervalMs
               : (smooth_desktop_pacing ? kDesktopPacerBurstIntervalMs : 40)));
     }
+    {
+      std::unique_lock sender_lock(stream_senders_mutex_);
+      if (video_send_paused_) {
+        for (auto& [_, context] : stream_senders_) {
+          if (!context || context->type != StreamType::kVideo) continue;
+          context->desired_target_bitrate.reset();
+          context->applied_target_bitrate.reset();
+        }
+      }
+    }
     PostUpdates(controller_->SetRelayPath(relay_path, now, true));
   });
 }
@@ -3139,17 +3174,37 @@ int IceTransportController::UpdateVideoSettings(
     config.video_degradation_preference = preference;
     ResolutionAdapter adapter(quality, frame_rate, config.video_content_type,
                               preference);
+    const int64_t now_ms = self->clock_->CurrentTimeMs();
+    auto is_active = [now_ms](const std::shared_ptr<StreamContext>& context) {
+      constexpr int64_t kActiveStreamTimeoutMs = 100;
+      return context &&
+             ((context->last_active_time &&
+               now_ms - *context->last_active_time < kActiveStreamTimeoutMs) ||
+              (context->type == StreamType::kVideo &&
+               context->last_capture_time &&
+               now_ms - *context->last_capture_time < kActiveStreamTimeoutMs));
+    };
     int video_stream_count = 0;
+    int active_video_stream_count = 0;
     for (const auto& [_, context] : self->stream_senders_) {
       if (context && context->type == StreamType::kVideo && context->codec) {
         ++video_stream_count;
+        if (is_active(context)) {
+          ++active_video_stream_count;
+        }
       }
     }
+    const int budget_stream_divisor =
+        active_video_stream_count > 0
+            ? active_video_stream_count
+            : (config.video_content_type == MiniRtcVideoContentType::ScreenContent
+                   ? 1
+                   : std::max(1, video_stream_count));
     const int64_t transport_bitrate_bps =
         self->video_transport_bitrate_bps_.load();
     const int64_t transport_stream_bitrate =
         transport_bitrate_bps > 0
-            ? transport_bitrate_bps / std::max(1, video_stream_count)
+            ? transport_bitrate_bps / budget_stream_divisor
             : 0;
     for (auto& [name, context] : self->stream_senders_) {
       if (!context || context->type != StreamType::kVideo || !context->codec)
@@ -3180,9 +3235,15 @@ int IceTransportController::UpdateVideoSettings(
       stream_config.init_bitrate = clamped_bitrate;
       stream_config.average_bitrate = clamped_bitrate;
       if (context->source_width > 0 && context->source_height > 0) {
-        adapter.GetResolution(stream_config.init_bitrate, context->source_width,
-                              context->source_height, &stream_config.init_width,
-                              &stream_config.init_height);
+        int resolved_width = 0;
+        int resolved_height = 0;
+        if (adapter.GetResolution(stream_config.init_bitrate,
+                                  context->source_width, context->source_height,
+                                  &resolved_width, &resolved_height) == 0 &&
+            resolved_width >= 2 && resolved_height >= 2) {
+          stream_config.init_width = resolved_width;
+          stream_config.init_height = resolved_height;
+        }
       }
       encoders.push_back({name, context, context->codec, stream_config});
     }

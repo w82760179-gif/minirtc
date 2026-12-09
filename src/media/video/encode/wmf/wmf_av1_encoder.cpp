@@ -76,9 +76,9 @@ int EffectiveTargetBitrate(const MediaCodecConfig& config) {
 }
 
 int ComputePeakBitrate(int target_bps, int max_bps) {
-  // Keep PeakConstrainedVBR bursts smooth (1.20x) so keyframes and fast
+  // Keep PeakConstrainedVBR bursts tight (1.15x) so window dragging and fast
   // scrolling do not overflow shallow cellular/TURN UDP queues.
-  const int64_t burst = static_cast<int64_t>(target_bps) * 6 / 5;
+  const int64_t burst = static_cast<int64_t>(target_bps) * 23 / 20;
   const int64_t cap =
       max_bps > 0 ? std::max<int64_t>(target_bps, max_bps) : burst;
   const int64_t clamped = std::min<int64_t>(
@@ -95,25 +95,25 @@ int ComputeHardwareMeanBitrate(int target_bps, int max_bps, int cfg_fps,
   if (effective_fps < 15) return base;
   const int safe_cfg_fps = std::clamp(cfg_fps, 1, 240);
   const int clamped_fps =
-      std::clamp(effective_fps, 20, std::max(20, safe_cfg_fps));
+      std::clamp(effective_fps, 30, std::max(30, safe_cfg_fps));
   // Hardware AV1 MFT (Intel Arc / QSV) budgets bits per frame from
   // MeanBitRate / MF_MT_FRAME_RATE (ignoring IMFSample timestamps) and
-  // PeakConstrainedVBR additionally undershoots MeanBitRate by ~25-30%.
-  // Full fps compensation (up to 3.0x, total 3.25x) is needed on relay-capped
-  // links (<= 5 Mbps), while on high-bitrate P2P links (> 5 Mbps) multiplying
-  // up into the 30 Mbps ceiling causes multi-frame overshoot bursts on Wi-Fi
-  // when motion resumes. Taper max_fps_scale smoothly from 3.0 at 5 Mbps down
-  // to 1.0 at >= 10 Mbps while preserving the 1.25x PeakConstrainedVBR gain.
-  double max_fps_scale = 3.0;
+  // PeakConstrainedVBR additionally undershoots MeanBitRate by ~25%.
+  // Bound fps compensation to 2.0x (total 2.25x) on relay-capped links
+  // (<= 5 Mbps) and clamp effective_fps >= 30 so transient pacer drops during
+  // window dragging cannot trigger a 3x bitrate overshoot positive-feedback
+  // loop. Taper smoothly down to 1.0x on >= 10 Mbps P2P links while preserving
+  // the 1.25x PeakConstrainedVBR gain.
+  double max_fps_scale = 2.0;
   if (base > 5'000'000) {
     const double t = std::clamp(
         static_cast<double>(base - 5'000'000) / 5'000'000.0, 0.0, 1.0);
-    max_fps_scale = 3.0 - t * 2.0;
+    max_fps_scale = 2.0 - t * 1.0;
   }
   const double fps_scale = std::clamp(
       static_cast<double>(safe_cfg_fps) / clamped_fps, 1.0, max_fps_scale);
   const double vbr_gain = peak_constrained_vbr ? 1.25 : 1.0;
-  const double total_scale = std::min(fps_scale * vbr_gain, 3.25);
+  const double total_scale = std::min(fps_scale * vbr_gain, 2.25);
   const int64_t scaled = static_cast<int64_t>(
       std::llround(static_cast<double>(base) * total_scale));
   const int64_t ceiling = max_bps > 0 ? std::max<int64_t>(base, max_bps)
