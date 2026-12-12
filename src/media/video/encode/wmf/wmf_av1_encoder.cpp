@@ -1,8 +1,6 @@
 #include "wmf_av1_encoder.h"
 
 #include <codecapi.h>
-#include <d3d11.h>
-#include <mfapi.h>
 #include <strmif.h>
 
 #include <algorithm>
@@ -216,34 +214,12 @@ class WmfAv1Encoder::Impl {
     });
   }
 
-  ComPtr<ID3D11Device> device_;
-  ComPtr<IMFDXGIDeviceManager> manager_;
-  bool texture_rejected_ = false;
-  bool texture_active_ = false;
-
-  HRESULT MakeTextureSample(ID3D11Texture2D* texture, LONGLONG time,
-                            LONGLONG duration, ComPtr<IMFSample>& sample) {
-    ComPtr<IMFMediaBuffer> buffer;
-    HRESULT hr = MFCreateDXGISurfaceBuffer(__uuidof(ID3D11Texture2D), texture,
-        0, FALSE, &buffer);
-    if (FAILED(hr)) return hr;
-    DWORD length = 0;
-    if (FAILED(hr = buffer->GetMaxLength(&length)) ||
-        FAILED(hr = buffer->SetCurrentLength(length)) ||
-        FAILED(hr = MFCreateSample(&sample)) ||
-        FAILED(hr = sample->AddBuffer(buffer.Get())) ||
-        FAILED(hr = sample->SetSampleTime(time))) return hr;
-    return sample->SetSampleDuration(duration);
-  }
-
   void Reset() {
     event_callback_.Reset();
     event_queue_.reset();
     events_.Reset();
     api_.Reset();
     wmf::ShutdownTransform(encoder_);
-    manager_.Reset();
-    texture_active_ = false;
     input_credit_ = 0;
     sequence_header_.clear();
     sequence_ = 0;
@@ -276,15 +252,6 @@ class WmfAv1Encoder::Impl {
       if (FAILED(hr)) return hr;
       event_queue_ = std::make_shared<AsyncEventQueue>();
       event_callback_.Attach(new MftEventCallback(events_, event_queue_));
-    }
-    if (device_) {
-      if (!MFGetAttributeUINT32(attributes.Get(), MF_SA_D3D11_AWARE, FALSE))
-        return E_NOINTERFACE;
-      UINT token = 0;
-      if (FAILED(hr = MFCreateDXGIDeviceManager(&token, &manager_)) ||
-          FAILED(hr = manager_->ResetDevice(device_.Get(), token)) ||
-          FAILED(hr = encoder_->ProcessMessage(MFT_MESSAGE_SET_D3D_MANAGER,
-              reinterpret_cast<ULONG_PTR>(manager_.Get())))) return hr;
     }
     DWORD inputs = 0, outputs = 0;
     hr = encoder_->GetStreamCount(&inputs, &outputs);
@@ -449,17 +416,6 @@ class WmfAv1Encoder::Impl {
 
   HRESULT EncodeHardware(const RawFrame& raw,
                          std::vector<EncodedFrame>& frames) {
-    ID3D11Texture2D* texture = nullptr;
-    ComPtr<ID3D11Device> incoming;
-    if (const auto* native = raw.NativeFrame()) {
-      if (native->type != MiniRtcNativeVideoFrameD3D11Nv12) return E_INVALIDARG;
-      texture = static_cast<ID3D11Texture2D*>(native->payload.d3d11_nv12);
-      texture->GetDevice(&incoming);
-    }
-    if (device_.Get() != incoming.Get()) {
-      device_ = incoming;
-      reconfigure_ = true;
-    }
     if (raw.Width() != static_cast<uint32_t>(config_.init_width) ||
         raw.Height() != static_cast<uint32_t>(config_.init_height) ||
         reconfigure_) {
@@ -485,11 +441,8 @@ class WmfAv1Encoder::Impl {
         raw.CapturedTimestamp(), fallback_us, input_frame_rate_);
     size_t input_size = 0;
     GetNv12FrameSize(raw.Width(), raw.Height(), &input_size);
-    HRESULT hr = texture
-        ? MakeTextureSample(texture, timing.time_100ns, timing.duration_100ns, input)
-        : wmf::CreateSample(raw.Buffer(), input_size, timing.time_100ns,
-                            timing.duration_100ns, input);
-    texture_active_ = texture && SUCCEEDED(hr);
+    HRESULT hr = wmf::CreateSample(raw.Buffer(), input_size, timing.time_100ns,
+                                   timing.duration_100ns, input);
     if (FAILED(hr)) return hr;
 
     const auto deadline =
@@ -758,33 +711,15 @@ int WmfAv1Encoder::Init(const MediaCodecConfig& config) {
   });
 }
 
-int WmfAv1Encoder::Encode(const RawFrame& source,
+int WmfAv1Encoder::Encode(const RawFrame& raw,
                           std::function<int(const EncodedFrame&)> callback) {
   size_t size = 0;
-  // A retained descriptor is cheap to copy. Leave CPU input borrowed.
-  RawFrame readback;
-  if ((!source.Buffer() && !source.NativeFrame()) || source.Width() > 8192 || source.Height() > 8192 ||
-      !GetNv12FrameSize(source.Width(), source.Height(), &size) || source.Size() < size)
+  if (!raw.Buffer() || raw.Width() > 8192 || raw.Height() > 8192 ||
+      !GetNv12FrameSize(raw.Width(), raw.Height(), &size) || raw.Size() < size)
     return -1;
   std::vector<EncodedFrame> frames;
   const int result = impl_->worker_.Call([&] {
     if (!impl_->initialized_) return -1;
-    if (source.NativeFrame()) {
-      if (!impl_->texture_rejected_ && !impl_->fallback_) {
-        const HRESULT gpu = impl_->EncodeHardware(source, frames);
-        if (SUCCEEDED(gpu)) return 0;
-        // Do not waste the HW recovery budget on an unsupported surface.
-        LOG_WARN("AV1 D3D11 input rejected ({:08x}), restoring memory input",
-                 static_cast<uint32_t>(gpu));
-        frames.clear();
-        impl_->texture_rejected_ = true;
-        impl_->device_.Reset();
-        impl_->reconfigure_ = true;
-      }
-      readback = source;
-      if (!readback.MaterializeNativeFrame()) return -1;
-    }
-    const RawFrame& raw = source.NativeFrame() ? readback : source;
     constexpr int kMaxHwRecoveriesPerWindow = 3;
     constexpr auto kHwRecoveryWindow = std::chrono::seconds(60);
     constexpr auto kFallbackRetryCooldown = std::chrono::seconds(60);
@@ -1005,8 +940,6 @@ int WmfAv1Encoder::GetResolution(int* width, int* height) const {
 std::string WmfAv1Encoder::GetEncoderName() const {
   return impl_->worker_.Call([&]() -> std::string {
     return impl_->fallback_ ? impl_->fallback_->GetEncoderName()
-                            : impl_->texture_active_ ? "Media Foundation (AV1, HW, D3D11)"
-                            : impl_->texture_rejected_ ? "Media Foundation (AV1, HW, readback)"
                             : "Media Foundation (AV1, HW)";
   });
 }

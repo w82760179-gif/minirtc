@@ -58,10 +58,6 @@ inline const MiniRtcNativeVideoFrame* GetNativeVideoFrame(
                      frame->payload.cuda_nv12.context
                  ? frame
                  : nullptr;
-#ifdef _WIN32
-    case MiniRtcNativeVideoFrameD3D11Nv12:
-      return frame->payload.d3d11_nv12 ? frame : nullptr;
-#endif
     case MiniRtcNativeVideoFrameCVPixelBuffer:
       return frame->payload.cv_pixel_buffer ? frame : nullptr;
     case MiniRtcNativeVideoFrameNone:

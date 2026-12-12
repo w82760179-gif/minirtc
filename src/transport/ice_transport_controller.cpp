@@ -856,13 +856,13 @@ int IceTransportController::SendVideo(const MiniRtcVideoFrame* video_frame,
   if (task_queue_encode_) {
     if (!video_frame_cadences_[channel_name].Accept(
             clock_->CurrentTimeUs(), media_config_.max_frame_rate)) {
-      ++perf_.cadence;
+      ++perf_->cadence;
       return 0;
     }
     context->capture_input_frame_total.fetch_add(1,
                                                  std::memory_order_relaxed);
-    bool keyframe_pending = b_force_i_frame_.load();
     {
+      bool keyframe_pending = b_force_i_frame_.load();
       if (!keyframe_pending) {
         std::lock_guard<std::mutex> keyframe_lock(force_i_frame_streams_mutex_);
         keyframe_pending = force_i_frame_streams_.count(channel_name) != 0;
@@ -874,7 +874,7 @@ int IceTransportController::SendVideo(const MiniRtcVideoFrame* video_frame,
       if (context->video_rate_control.DropFrame(
               clock_->CurrentTimeUs(), media_config_.max_frame_rate,
               keyframe_pending)) {
-        ++perf_.rate;
+        ++perf_->rate;
         return 0;
       }
     }
@@ -883,26 +883,17 @@ int IceTransportController::SendVideo(const MiniRtcVideoFrame* video_frame,
       const auto expected_queue = paced_sender_->ExpectedQueueTime();
       const auto oldest_wait = paced_sender_->OldestPacketWaitTime();
       const int64_t wait_ms = std::clamp<int64_t>(expected_queue.ms(), 0, 10000);
-      perf_.pacer_ms += wait_ms;
-      ++perf_.samples;
-      const auto now_ms = clock_->CurrentTimeMs();
-      const bool relay_pressure = relay_path_state_.load() == 1 &&
-          wait_ms >= 45 && oldest_wait >= TimeDelta::Millis(35);
-      if (!relay_pressure) relay_pressure_since_ms_ = 0;
-      else if (!relay_pressure_since_ms_) relay_pressure_since_ms_ = now_ms;
-      // Preserve the initial burst and recovery frames. Only reduce the
-      // budget after persistent queue growth on a relay, before encoding.
-      const bool throttle = relay_pressure && !keyframe_pending &&
-          now_ms - relay_pressure_since_ms_ >= 200;
+      perf_->pacer_ms += wait_ms;
+      ++perf_->samples;
       const bool expected_queue_full =
-          expected_queue >= TimeDelta::Millis(throttle ? 60 : kDesktopFrameAdmissionQueueMs);
+          expected_queue >= TimeDelta::Millis(kDesktopFrameAdmissionQueueMs);
       const bool oldest_packet_expired =
           oldest_wait >= TimeDelta::Millis(kDesktopPacerQueueLimitMs);
       context->video_send_diagnostics.OnAdmission(
           clock_->CurrentTimeMs(), expected_queue_full || oldest_packet_expired,
           expected_queue.ms(), oldest_wait.ms());
       if (expected_queue_full || oldest_packet_expired) {
-        ++perf_.pacer;
+        ++perf_->pacer;
         // Remote desktop frames expire quickly. Stop admitting new frames
         // while the packet queue drains, and retain both sampled causes when
         // the queue's expected delay and oldest packet exceed their limits.
@@ -916,7 +907,7 @@ int IceTransportController::SendVideo(const MiniRtcVideoFrame* video_frame,
     // copying frames that are known to be dropped can consume hundreds of MB/s
     // and slow the capture callback itself below its configured frame rate.
     if (task_queue_encode_->PendingTasks() > 0) {
-      ++perf_.busy;
+      ++perf_->busy;
       context->encode_queue_dropped_frame_total.fetch_add(
           1, std::memory_order_relaxed);
       return 0;
@@ -927,7 +918,7 @@ int IceTransportController::SendVideo(const MiniRtcVideoFrame* video_frame,
     const bool sample_timings = get_logger()->should_log(spdlog::level::debug);
     const auto copy_start = sample_timings ? StageClock::now() : StageClock::time_point{};
 #endif
-    ++perf_.submitted;
+    ++perf_->submitted;
     RawFrame raw_frame = native_frame
                              ? RawFrame(*native_frame)
                              : RawFrame(
@@ -1174,8 +1165,8 @@ int IceTransportController::SendVideo(const MiniRtcVideoFrame* video_frame,
               if (context->video_settings_generation != settings_generation)
                 return 0;
             }
-            self->perf_.encode_us += std::max<int64_t>(0, self->clock_->CurrentTimeUs() - start_us);
-            ++self->perf_.encoded;
+            self->perf_->encode_us += std::max<int64_t>(0, self->clock_->CurrentTimeUs() - start_us);
+            ++self->perf_->encoded;
             const bool measure_encode_delay = is_first_callback;
             is_first_callback = false;
             return self->OnVideoEncoded(
@@ -2792,7 +2783,7 @@ void IceTransportController::OnReceiveCompleteFrame(
   }
 
   std::weak_ptr<IceTransportController> weak_self = shared_from_this();
-  ++perf_.received;
+  ++perf_->received;
   task_queue_decode_->PostTask([weak_self, received_frame = std::move(received_frame),
                                 queued = std::move(reservation), channel_name]() mutable {
     // The task queue can retain its last callable while idle.
@@ -2849,15 +2840,15 @@ void IceTransportController::OnReceiveCompleteFrame(
     }
     int num_frame_returned = codec->Decode(
         std::move(received_frame),
-        [weak_self, start_us = self->clock_->CurrentTimeUs(), on_receive_video, remote_user_id, channel_name,
+        [metrics = self->perf_, clock = self->clock_,
+         start_us = self->clock_->CurrentTimeUs(), on_receive_video, remote_user_id, channel_name,
          user_data, weak_context = std::weak_ptr<StreamContext>(stream_context),
          reservation = std::move(reservation)](const DecodedFrame* decoded_frame) {
           auto stream_context = weak_context.lock();
           if (!decoded_frame || !stream_context) return;
-          if (auto owner = weak_self.lock()) {
-            owner->perf_.decode_us += std::max<int64_t>(0, owner->clock_->CurrentTimeUs() - start_us);
-            ++owner->perf_.decoded;
-          }
+          // Do not prolong the peer lifetime on a decoder output thread.
+          metrics->decode_us += std::max<int64_t>(0, clock->CurrentTimeUs() - start_us);
+          ++metrics->decoded;
           // Asynchronous decoders deliver here on their own thread, so keep
           // the reset atomic rather than tied to the Decode call.
           stream_context->decode_inputs_without_output.store(0, std::memory_order_relaxed);
@@ -3392,29 +3383,29 @@ int IceTransportController::UpdateVideoSettings(
 void IceTransportController::PopulateVideoCodecStats(
     MiniRtcNetTrafficStats& stats) {
   {
-    std::lock_guard lock(perf_.sample_lock);
+    std::lock_guard lock(perf_->sample_lock);
     const auto now = clock_->CurrentTimeMs();
-    const auto elapsed = now - perf_.since_ms;
-    const bool valid = perf_.since_ms > 0 && elapsed > 0;
-    perf_.since_ms = now;
+    const auto elapsed = now - perf_->since_ms;
+    const bool valid = perf_->since_ms > 0 && elapsed > 0;
+    perf_->since_ms = now;
     auto fps = [&](int64_t n) -> int {
       return valid ? static_cast<int>((n * 1000 + elapsed / 2) / elapsed) : 0;
     };
     auto mean = [](int64_t total, int64_t n) -> int {
       return n ? static_cast<int>(total / n) : -1;
     };
-    const auto enc = perf_.encoded.exchange(0), dec = perf_.decoded.exchange(0);
-    stats.video_submitted_fps = fps(perf_.submitted.exchange(0));
+    const auto enc = perf_->encoded.exchange(0), dec = perf_->decoded.exchange(0);
+    stats.video_submitted_fps = fps(perf_->submitted.exchange(0));
     stats.video_encoded_fps = fps(enc);
-    stats.video_received_fps = fps(perf_.received.exchange(0));
+    stats.video_received_fps = fps(perf_->received.exchange(0));
     stats.video_decoded_fps = fps(dec);
-    stats.video_encode_us = mean(perf_.encode_us.exchange(0), enc);
-    stats.video_decode_us = mean(perf_.decode_us.exchange(0), dec);
-    stats.video_pacer_ms = mean(perf_.pacer_ms.exchange(0), perf_.samples.exchange(0));
-    stats.video_pacer_reject_fps = fps(perf_.pacer.exchange(0));
-    stats.video_cadence_reject_fps = fps(perf_.cadence.exchange(0));
-    stats.video_busy_fps = fps(perf_.busy.exchange(0));
-    stats.video_rate_reject_fps = fps(perf_.rate.exchange(0));
+    stats.video_encode_us = mean(perf_->encode_us.exchange(0), enc);
+    stats.video_decode_us = mean(perf_->decode_us.exchange(0), dec);
+    stats.video_pacer_ms = mean(perf_->pacer_ms.exchange(0), perf_->samples.exchange(0));
+    stats.video_pacer_reject_fps = fps(perf_->pacer.exchange(0));
+    stats.video_cadence_reject_fps = fps(perf_->cadence.exchange(0));
+    stats.video_busy_fps = fps(perf_->busy.exchange(0));
+    stats.video_rate_reject_fps = fps(perf_->rate.exchange(0));
   }
   // Copy ownership before asking a backend for its name. Some backends query
   // their worker thread, so never hold a stream lock while doing that work.

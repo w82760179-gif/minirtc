@@ -6,13 +6,14 @@ int main() {
     for (int phase : {0,1}) {
       minirtc::VideoFrameCadence gate;
       for (int i=0; i<rate*10; ++i) {
-        const int64_t at=1000000 + 1000000LL*i/rate + (i%2 == phase ? 2500 : 0);
+        const int64_t at=1000000 + 1000000LL*i/rate + (i%2 == phase ? 750 : 0);
         assert(gate.Accept(at,rate));
         assert(!gate.Accept(at,rate));
       }
       assert(gate.Accept(30000000,rate));
       assert(!gate.Accept(30000001,rate));
-      assert(gate.Accept(30000002,rate==90?60:90));
+      assert(!gate.Accept(30000002,rate==90?60:90));
+      assert(gate.Accept(30040000,rate==90?60:90));
     }
     minirtc::VideoFrameCadence gate;
     int sent=0;

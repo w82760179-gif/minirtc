@@ -182,7 +182,6 @@ enum MiniRtcNativeVideoFrameType : uint32_t {
   MiniRtcNativeVideoFrameCVPixelBuffer = 3,
   /// Output-only Surface buffer.
   MiniRtcNativeVideoFrameAndroidMediaCodec = 4,
-  MiniRtcNativeVideoFrameD3D11Nv12 = 5,
 };
 
 /// NV12 planes in CPU memory. Strides are bytes per row, including padding.
@@ -227,7 +226,6 @@ typedef union {
   MiniRtcCudaNv12Frame cuda_nv12;
   /// NV12 CVPixelBufferRef; use Apple APIs for plane access.
   void* cv_pixel_buffer;
-  void* d3d11_nv12;  // immutable ID3D11Texture2D with a single NV12 surface
 } MiniRtcNativeVideoFramePayload;
 
 /**

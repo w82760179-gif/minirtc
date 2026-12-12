@@ -70,7 +70,6 @@ struct AndroidCodecState {
   AMediaCodec* codec = nullptr;
   bool started = false, failed = false;
   bool encoder = false, surface_output = false;
-  bool low_latency = false;
   VideoCodecType type = VideoCodecType::H264;
   std::string name;
   std::unique_ptr<AndroidSurface> placeholder;
@@ -419,7 +418,6 @@ bool AndroidMediaCodec::Configure(int w, int h) {
     auto s = std::make_shared<AndroidCodecState>();
     s->encoder = encoder_;
     s->surface_output = !encoder_ && native_output_;
-    s->low_latency = use_low_latency;
     s->type = type_;
     s->name = info.name;
     s->width = cfg_w;
@@ -562,7 +560,7 @@ void AndroidMediaCodec::DrainLoop() {
     }
     auto changed = [&] { return stopping_ || sequence != input_sequence_; };
     if (pending)
-      wake_.wait_for(lock, std::chrono::milliseconds(output || (!encoder_ && native_output_) ? 1 : 3), changed);
+      wake_.wait_for(lock, std::chrono::milliseconds(output ? 1 : 3), changed);
     else
       wake_.wait(lock, changed);
   }
@@ -751,11 +749,7 @@ int AndroidMediaCodec::GetResolution(int* w, int* h) const {
 std::string AndroidMediaCodec::GetName() const {
   std::lock_guard<std::mutex> lock(mutex_);
   // Vendor component names remain in the configuration/output logs.
-  std::string label = type_ == VideoCodecType::AV1 ? "MediaCodec (AV1)" : "MediaCodec (H.264)";
-  if (state_ && !encoder_) {
-    label += state_->surface_output ? " Surface" : " CPU";
-    if (state_->low_latency) label += " LL";
-  }
-  return label;
+  return type_ == VideoCodecType::AV1 ? "MediaCodec (AV1)"
+                                    : "MediaCodec (H.264)";
 }
 }  // namespace minirtc
