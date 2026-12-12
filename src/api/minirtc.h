@@ -182,6 +182,7 @@ enum MiniRtcNativeVideoFrameType : uint32_t {
   MiniRtcNativeVideoFrameCVPixelBuffer = 3,
   /// Output-only Surface buffer.
   MiniRtcNativeVideoFrameAndroidMediaCodec = 4,
+  MiniRtcNativeVideoFrameD3D11Nv12 = 5,
 };
 
 /// NV12 planes in CPU memory. Strides are bytes per row, including padding.
@@ -226,6 +227,7 @@ typedef union {
   MiniRtcCudaNv12Frame cuda_nv12;
   /// NV12 CVPixelBufferRef; use Apple APIs for plane access.
   void* cv_pixel_buffer;
+  void* d3d11_nv12;  // immutable ID3D11Texture2D with a single NV12 surface
 } MiniRtcNativeVideoFramePayload;
 
 /**
@@ -359,6 +361,13 @@ typedef struct MiniRtcNetTrafficStats {
   /// Both are empty for relay paths and before a pair is selected.
   char local_endpoint[64] = {};
   char remote_endpoint[64] = {};
+  // Local per-peer rates, aggregated over active video streams.
+  int video_submitted_fps = 0, video_encoded_fps = 0;
+  int video_received_fps = 0, video_decoded_fps = 0;
+  int video_encode_us = -1, video_decode_us = -1, video_pacer_ms = -1;
+  int video_pacer_reject_fps = 0, video_cadence_reject_fps = 0;
+  int video_busy_fps = 0, video_rate_reject_fps = 0;
+
 } MiniRtcNetTrafficStats;
 
 // -----------------------------------------------------------------------------

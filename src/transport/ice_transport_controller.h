@@ -646,6 +646,16 @@ class IceTransportController
   VideoCodecType video_codec_type_ = VideoCodecType::H264;
   bool video_encoder_hardware_ = false;
   // Guarded by stream_senders_mutex_, separately for each display.
+  // Each peer owns its own counters. Avoid per-frame logging and lock
+  // acquisition in the capture, codec and network threads.
+  struct VideoMetrics {
+    std::atomic<int64_t> submitted{0}, encoded{0}, received{0}, decoded{0};
+    std::atomic<int64_t> encode_us{0}, decode_us{0}, pacer_ms{0}, samples{0};
+    std::atomic<int64_t> cadence{0}, busy{0}, pacer{0}, rate{0};
+    std::mutex sample_lock;
+    int64_t since_ms = 0;
+  } perf_;
+  int64_t relay_pressure_since_ms_ = 0;  // stream_senders_mutex_
   std::unordered_map<std::string, VideoFrameCadence> video_frame_cadences_;
   // Guarded by stream_senders_mutex_; each controller owns one peer's send state.
   bool video_send_paused_ = false;

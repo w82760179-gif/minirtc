@@ -17,16 +17,24 @@ namespace minirtc {
 class VideoFrameCadence {
  public:
   bool Accept(int64_t now_us, int frame_rate) {
-    if (now_us + 1000 < next_frame_us_) return false;
+    if (frame_rate < 1) return false;
     const int64_t interval_us = 1000000 / frame_rate;
+    // Downstream safety ceiling. Absorb upstream phase error, but retain
+    // the accumulated deadline so early callbacks never raise the mean rate.
+    if (frame_rate != rate_ || now_us < last_us_) next_frame_us_ = 0;
+    rate_ = frame_rate;
+    last_us_ = now_us;
+    if (now_us + interval_us / 2 < next_frame_us_) return false;
     next_frame_us_ =
         next_frame_us_ == 0
             ? now_us + interval_us
-            : std::max(next_frame_us_ + interval_us, now_us + interval_us / 2);
+            : std::max(next_frame_us_ + interval_us, now_us + interval_us * 3 / 4);
     return true;
   }
 
  private:
+  int rate_ = 0;
+  int64_t last_us_ = 0;
   int64_t next_frame_us_ = 0;
 };
 
