@@ -861,8 +861,8 @@ int IceTransportController::SendVideo(const MiniRtcVideoFrame* video_frame,
     }
     context->capture_input_frame_total.fetch_add(1,
                                                  std::memory_order_relaxed);
+    bool keyframe_pending = b_force_i_frame_.load();
     {
-      bool keyframe_pending = b_force_i_frame_.load();
       if (!keyframe_pending) {
         std::lock_guard<std::mutex> keyframe_lock(force_i_frame_streams_mutex_);
         keyframe_pending = force_i_frame_streams_.count(channel_name) != 0;
