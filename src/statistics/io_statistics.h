@@ -90,19 +90,25 @@ class IOStatistics {
 
   std::atomic<uint32_t> video_inbound_bytes_ = 0;
   std::atomic<uint32_t> video_outbound_bytes_ = 0;
+  std::atomic<bool> video_seq_initialized_{false};
   std::atomic<uint16_t> last_received_video_rtp_pkt_seq_ = 0;
+  bool has_previous_video_period_seq_ = false;
   uint16_t current_period_last_received_video_rtp_pkt_seq_ = 0;
   uint16_t previous_period_last_received_video_rtp_pkt_seq_ = 0;
   uint16_t expected_video_inbound_rtp_pkt_cnt_ = 0;
   std::atomic<uint32_t> audio_inbound_bytes_ = 0;
   std::atomic<uint32_t> audio_outbound_bytes_ = 0;
+  std::atomic<bool> audio_seq_initialized_{false};
   std::atomic<uint16_t> last_received_audio_rtp_pkt_seq_ = 0;
+  bool has_previous_audio_period_seq_ = false;
   uint16_t current_period_last_received_audio_rtp_pkt_seq_ = 0;
   uint16_t previous_period_last_received_audio_rtp_pkt_seq_ = 0;
   uint16_t expected_audio_inbound_rtp_pkt_cnt_ = 0;
   std::atomic<uint32_t> data_inbound_bytes_ = 0;
   std::atomic<uint32_t> data_outbound_bytes_ = 0;
+  std::atomic<bool> data_seq_initialized_{false};
   std::atomic<uint16_t> last_received_data_rtp_pkt_seq_ = 0;
+  bool has_previous_data_period_seq_ = false;
   uint16_t current_period_last_received_data_rtp_pkt_seq_ = 0;
   uint16_t previous_period_last_received_data_rtp_pkt_seq_ = 0;
   uint16_t expected_data_inbound_rtp_pkt_cnt_ = 0;

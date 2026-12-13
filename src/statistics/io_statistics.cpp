@@ -41,83 +41,92 @@ void IOStatistics::Process() {
     cond_var_.wait_for(lock, std::chrono::milliseconds(interval_),
                        [this] { return !running_; });
 
-    video_inbound_bitrate_ = video_inbound_bytes_.load() * 1000 * 8 / interval_;
+    video_inbound_bitrate_ = video_inbound_bytes_.exchange(0) * 1000 * 8 / interval_;
     video_outbound_bitrate_ =
-        video_outbound_bytes_.load() * 1000 * 8 / interval_;
-    audio_inbound_bitrate_ = audio_inbound_bytes_.load() * 1000 * 8 / interval_;
+        video_outbound_bytes_.exchange(0) * 1000 * 8 / interval_;
+    audio_inbound_bitrate_ = audio_inbound_bytes_.exchange(0) * 1000 * 8 / interval_;
     audio_outbound_bitrate_ =
-        audio_outbound_bytes_.load() * 1000 * 8 / interval_;
-    data_inbound_bitrate_ = data_inbound_bytes_.load() * 1000 * 8 / interval_;
-    data_outbound_bitrate_ = data_outbound_bytes_.load() * 1000 * 8 / interval_;
+        audio_outbound_bytes_.exchange(0) * 1000 * 8 / interval_;
+    data_inbound_bitrate_ = data_inbound_bytes_.exchange(0) * 1000 * 8 / interval_;
+    data_outbound_bitrate_ = data_outbound_bytes_.exchange(0) * 1000 * 8 / interval_;
     total_inbound_bitrate_ =
         video_inbound_bitrate_ + audio_inbound_bitrate_ + data_inbound_bitrate_;
     total_outbound_bitrate_ = video_outbound_bitrate_ +
                               audio_outbound_bitrate_ + data_outbound_bitrate_;
 
-    // packet loss rate
-    current_period_last_received_video_rtp_pkt_seq_ =
-        last_received_video_rtp_pkt_seq_.load();
-    expected_video_inbound_rtp_pkt_cnt_ =
-        current_period_last_received_video_rtp_pkt_seq_ -
-        previous_period_last_received_video_rtp_pkt_seq_ - 1;
-    previous_period_last_received_video_rtp_pkt_seq_ =
-        current_period_last_received_video_rtp_pkt_seq_;
-    if (current_period_last_received_video_rtp_pkt_seq_ > 0 &&
-        expected_video_inbound_rtp_pkt_cnt_ > 0) {
-      video_rtp_pkt_loss_rate_ = video_rtp_pkt_loss_cnt_.load() /
-                                 (float)expected_video_inbound_rtp_pkt_cnt_;
-      if (video_rtp_pkt_loss_rate_ > 1.0f) {
-        video_rtp_pkt_loss_rate_ = 1.0f;
+    // Compute per-stream loss using exact mod-65536 RTP sequence deltas.
+    const uint32_t video_loss_cnt = video_rtp_pkt_loss_cnt_.exchange(0);
+    const uint32_t audio_loss_cnt = audio_rtp_pkt_loss_cnt_.exchange(0);
+    const uint32_t data_loss_cnt = data_rtp_pkt_loss_cnt_.exchange(0);
+
+    expected_video_inbound_rtp_pkt_cnt_ = 0;
+    video_rtp_pkt_loss_rate_ = 0.0f;
+    if (video_seq_initialized_.load(std::memory_order_acquire)) {
+      current_period_last_received_video_rtp_pkt_seq_ =
+          last_received_video_rtp_pkt_seq_.load(std::memory_order_relaxed);
+      if (has_previous_video_period_seq_) {
+        const uint16_t delta = static_cast<uint16_t>(
+            current_period_last_received_video_rtp_pkt_seq_ -
+            previous_period_last_received_video_rtp_pkt_seq_);
+        if (delta > 0 && delta < 32768) {
+          expected_video_inbound_rtp_pkt_cnt_ = delta;
+          video_rtp_pkt_loss_rate_ = static_cast<float>(video_loss_cnt) /
+                                     static_cast<float>(delta);
+          if (video_rtp_pkt_loss_rate_ > 1.0f) {
+            video_rtp_pkt_loss_rate_ = 1.0f;
+          }
+        }
       }
-    } else {
-      video_rtp_pkt_loss_rate_ = 0;
+      previous_period_last_received_video_rtp_pkt_seq_ =
+          current_period_last_received_video_rtp_pkt_seq_;
+      has_previous_video_period_seq_ = true;
     }
 
-    current_period_last_received_audio_rtp_pkt_seq_ =
-        last_received_audio_rtp_pkt_seq_.load();
-    expected_audio_inbound_rtp_pkt_cnt_ =
-        current_period_last_received_audio_rtp_pkt_seq_ -
-        previous_period_last_received_audio_rtp_pkt_seq_ - 1;
-    previous_period_last_received_audio_rtp_pkt_seq_ =
-        current_period_last_received_audio_rtp_pkt_seq_;
-    if (current_period_last_received_audio_rtp_pkt_seq_ > 0 &&
-        expected_audio_inbound_rtp_pkt_cnt_ > 0) {
-      audio_rtp_pkt_loss_rate_ = audio_rtp_pkt_loss_cnt_.load() /
-                                 (float)expected_audio_inbound_rtp_pkt_cnt_;
-      if (audio_rtp_pkt_loss_rate_ > 1.0f) {
-        audio_rtp_pkt_loss_rate_ = 1.0f;
+    expected_audio_inbound_rtp_pkt_cnt_ = 0;
+    audio_rtp_pkt_loss_rate_ = 0.0f;
+    if (audio_seq_initialized_.load(std::memory_order_acquire)) {
+      current_period_last_received_audio_rtp_pkt_seq_ =
+          last_received_audio_rtp_pkt_seq_.load(std::memory_order_relaxed);
+      if (has_previous_audio_period_seq_) {
+        const uint16_t delta = static_cast<uint16_t>(
+            current_period_last_received_audio_rtp_pkt_seq_ -
+            previous_period_last_received_audio_rtp_pkt_seq_);
+        if (delta > 0 && delta < 32768) {
+          expected_audio_inbound_rtp_pkt_cnt_ = delta;
+          audio_rtp_pkt_loss_rate_ = static_cast<float>(audio_loss_cnt) /
+                                     static_cast<float>(delta);
+          if (audio_rtp_pkt_loss_rate_ > 1.0f) {
+            audio_rtp_pkt_loss_rate_ = 1.0f;
+          }
+        }
       }
-    } else {
-      audio_rtp_pkt_loss_rate_ = 0;
+      previous_period_last_received_audio_rtp_pkt_seq_ =
+          current_period_last_received_audio_rtp_pkt_seq_;
+      has_previous_audio_period_seq_ = true;
     }
 
-    current_period_last_received_data_rtp_pkt_seq_ =
-        last_received_data_rtp_pkt_seq_.load();
-    expected_data_inbound_rtp_pkt_cnt_ =
-        current_period_last_received_data_rtp_pkt_seq_ -
-        previous_period_last_received_data_rtp_pkt_seq_ - 1;
-    previous_period_last_received_data_rtp_pkt_seq_ =
-        current_period_last_received_data_rtp_pkt_seq_;
-    if (current_period_last_received_data_rtp_pkt_seq_ > 0 &&
-        expected_data_inbound_rtp_pkt_cnt_ > 0) {
-      data_rtp_pkt_loss_rate_ = data_rtp_pkt_loss_cnt_.load() /
-                                (float)expected_data_inbound_rtp_pkt_cnt_;
-      if (data_rtp_pkt_loss_rate_ > 1.0f) {
-        data_rtp_pkt_loss_rate_ = 1.0f;
+    expected_data_inbound_rtp_pkt_cnt_ = 0;
+    data_rtp_pkt_loss_rate_ = 0.0f;
+    if (data_seq_initialized_.load(std::memory_order_acquire)) {
+      current_period_last_received_data_rtp_pkt_seq_ =
+          last_received_data_rtp_pkt_seq_.load(std::memory_order_relaxed);
+      if (has_previous_data_period_seq_) {
+        const uint16_t delta = static_cast<uint16_t>(
+            current_period_last_received_data_rtp_pkt_seq_ -
+            previous_period_last_received_data_rtp_pkt_seq_);
+        if (delta > 0 && delta < 32768) {
+          expected_data_inbound_rtp_pkt_cnt_ = delta;
+          data_rtp_pkt_loss_rate_ = static_cast<float>(data_loss_cnt) /
+                                    static_cast<float>(delta);
+          if (data_rtp_pkt_loss_rate_ > 1.0f) {
+            data_rtp_pkt_loss_rate_ = 1.0f;
+          }
+        }
       }
-    } else {
-      data_rtp_pkt_loss_rate_ = 0;
+      previous_period_last_received_data_rtp_pkt_seq_ =
+          current_period_last_received_data_rtp_pkt_seq_;
+      has_previous_data_period_seq_ = true;
     }
-
-    video_inbound_bytes_.store(0);
-    video_outbound_bytes_.store(0);
-    audio_inbound_bytes_.store(0);
-    audio_outbound_bytes_.store(0);
-    data_inbound_bytes_.store(0);
-    data_outbound_bytes_.store(0);
-    video_rtp_pkt_loss_cnt_.store(0);
-    audio_rtp_pkt_loss_cnt_.store(0);
-    data_rtp_pkt_loss_cnt_.store(0);
 
     if (io_report_callback_) {
       NetTrafficStats net_traffic_stats;
@@ -151,9 +160,22 @@ void IOStatistics::Process() {
           data_outbound_rtp_pkt_cnt_.load();
 
       net_traffic_stats.total_inbound_stats.bitrate = total_inbound_bitrate_;
-      net_traffic_stats.total_inbound_stats.loss_rate =
-          video_rtp_pkt_loss_rate_ + audio_rtp_pkt_loss_rate_ +
-          data_rtp_pkt_loss_rate_;
+      const uint32_t total_expected =
+          static_cast<uint32_t>(expected_video_inbound_rtp_pkt_cnt_) +
+          static_cast<uint32_t>(expected_audio_inbound_rtp_pkt_cnt_) +
+          static_cast<uint32_t>(expected_data_inbound_rtp_pkt_cnt_);
+      const uint32_t total_loss =
+          (expected_video_inbound_rtp_pkt_cnt_ > 0 ? video_loss_cnt : 0u) +
+          (expected_audio_inbound_rtp_pkt_cnt_ > 0 ? audio_loss_cnt : 0u) +
+          (expected_data_inbound_rtp_pkt_cnt_ > 0 ? data_loss_cnt : 0u);
+      float total_loss_rate = total_expected > 0
+                                  ? static_cast<float>(total_loss) /
+                                        static_cast<float>(total_expected)
+                                  : 0.0f;
+      if (total_loss_rate > 1.0f) {
+        total_loss_rate = 1.0f;
+      }
+      net_traffic_stats.total_inbound_stats.loss_rate = total_loss_rate;
       net_traffic_stats.total_inbound_stats.rtp_packet_count =
           net_traffic_stats.video_inbound_stats.rtp_packet_count +
           net_traffic_stats.audio_inbound_stats.rtp_packet_count +
@@ -198,8 +220,9 @@ void IOStatistics::UpdateVideoPacketLossCount(uint16_t seq_num) {
       (std::numeric_limits<uint16_t>::max() / 2) + 1;  // 32768
   uint16_t last_v_seq = last_received_video_rtp_pkt_seq_.load();
 
-  if (last_v_seq == 0) {
-    last_received_video_rtp_pkt_seq_.store(seq_num);
+  if (!video_seq_initialized_.load(std::memory_order_acquire)) {
+    last_received_video_rtp_pkt_seq_.store(seq_num, std::memory_order_relaxed);
+    video_seq_initialized_.store(true, std::memory_order_release);
     return;
   }
 
@@ -231,8 +254,9 @@ void IOStatistics::UpdateAudioPacketLossCount(uint16_t seq_num) {
       (std::numeric_limits<uint16_t>::max() / 2) + 1;  // 32768
   uint16_t last_a_seq = last_received_audio_rtp_pkt_seq_.load();
 
-  if (last_a_seq == 0) {
-    last_received_audio_rtp_pkt_seq_.store(seq_num);
+  if (!audio_seq_initialized_.load(std::memory_order_acquire)) {
+    last_received_audio_rtp_pkt_seq_.store(seq_num, std::memory_order_relaxed);
+    audio_seq_initialized_.store(true, std::memory_order_release);
     return;
   }
 
@@ -264,8 +288,9 @@ void IOStatistics::UpdateDataPacketLossCount(uint16_t seq_num) {
       (std::numeric_limits<uint16_t>::max() / 2) + 1;  // 32768
   uint16_t last_d_seq = last_received_data_rtp_pkt_seq_.load();
 
-  if (last_d_seq == 0) {
-    last_received_data_rtp_pkt_seq_.store(seq_num);
+  if (!data_seq_initialized_.load(std::memory_order_acquire)) {
+    last_received_data_rtp_pkt_seq_.store(seq_num, std::memory_order_relaxed);
+    data_seq_initialized_.store(true, std::memory_order_release);
     return;
   }
 
