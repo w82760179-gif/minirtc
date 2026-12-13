@@ -185,9 +185,11 @@ void IceTransportController::Create(bool offer_peer, std::string remote_user_id,
 
   controller_ = std::make_unique<CongestionControl>(
       starting_bitrates_, disable_receiver_padding_probing_);
-  if (video_bitrate_limit_bps_ > 0)
+  const int initial_video_bitrate_limit_bps =
+      video_bitrate_limit_bps_.load(std::memory_order_acquire);
+  if (initial_video_bitrate_limit_bps > 0)
     controller_->SetMaxTotalAllocatedBitrate(
-        DataRate::BitsPerSec(video_bitrate_limit_bps_));
+        DataRate::BitsPerSec(initial_video_bitrate_limit_bps));
   const int relay_path_state =
       relay_path_state_.load(std::memory_order_acquire);
   if (relay_path_state >= 0) {
@@ -3043,13 +3045,41 @@ int IceTransportController::UpdateVideoBitrateLimit(int max_bitrate_bps) {
   return task_queue_cc_->PostTask([weak, max_bitrate_bps] {
     auto self = weak.lock();
     if (!self || !self->is_running_.load()) return;
-    if (self->video_bitrate_limit_bps_ == max_bitrate_bps) return;
-    self->video_bitrate_limit_bps_ = max_bitrate_bps;
-    if (self->controller_)
-      self->controller_->SetMaxTotalAllocatedBitrate(
-          DataRate::BitsPerSec(max_bitrate_bps));
+    if (self->video_bitrate_limit_bps_.load(std::memory_order_acquire) ==
+        max_bitrate_bps)
+      return;
+    self->video_bitrate_limit_bps_.store(max_bitrate_bps,
+                                         std::memory_order_release);
+    if (self->controller_) {
+      const auto now = webrtc::Timestamp::Millis(
+          self->webrtc_clock_->TimeInMilliseconds());
+      self->PostUpdates(self->controller_->SetMaxTotalAllocatedBitrate(
+          DataRate::BitsPerSec(max_bitrate_bps), now));
+    }
     if (self->paced_sender_)
       self->paced_sender_->SetProbeBitrateLimit(max_bitrate_bps);
+    if (self->task_queue_encode_) {
+      const int encoder_max_bps = EffectiveEncoderMaxBitrate(
+          max_bitrate_bps, self->media_config_.max_bitrate);
+      std::vector<std::shared_ptr<MediaCodec>> video_codecs;
+      {
+        std::shared_lock lock(self->stream_senders_mutex_);
+        for (const auto& entry : self->stream_senders_) {
+          const auto& context = entry.second;
+          if (context && context->type == StreamType::kVideo && context->codec) {
+            video_codecs.push_back(context->codec);
+          }
+        }
+      }
+      if (!video_codecs.empty()) {
+        self->task_queue_encode_->PostTask(
+            [codecs = std::move(video_codecs), encoder_max_bps]() {
+              for (const auto& codec : codecs) {
+                codec->SetMaxBitrate(encoder_max_bps);
+              }
+            });
+      }
+    }
     self->UpdateFecProtection();
     self->UpdateVideoBitrateAllocation();
   }) ? 0 : -1;
@@ -3187,6 +3217,9 @@ int IceTransportController::UpdateVideoSettings(
       return;
     }
     auto config = self->media_config_;
+    config.max_bitrate = EffectiveEncoderMaxBitrate(
+        self->video_bitrate_limit_bps_.load(std::memory_order_acquire),
+        config.max_bitrate);
     config.max_frame_rate = frame_rate;
     config.video_degradation_preference = preference;
     ResolutionAdapter adapter(quality, frame_rate, config.video_content_type,
@@ -3461,9 +3494,13 @@ int IceTransportController::CreateStreamCodecs(
 
       if (context->type == StreamType::kVideo) {
         if (!context->codec) {
+          auto video_config = media_config_;
+          video_config.max_bitrate = EffectiveEncoderMaxBitrate(
+              video_bitrate_limit_bps_.load(std::memory_order_acquire),
+              video_config.max_bitrate);
           context->codec =
               VideoEncoderFactory::CreateInitializedVideoEncoder(
-                  clock, media_config_, hardware_acceleration, codec_type);
+                  clock, video_config, hardware_acceleration, codec_type);
           if (!context->codec) {
             LOG_ERROR("Create and initialize encoder for [{}] failed",
                       channel_name);
@@ -4267,7 +4304,7 @@ void IceTransportController::UpdateFecProtection() {
     const int64_t other =
         int64_t(audio) * 64000 + (data ? target_bitrate_ / 10 : 0);
     int64_t video_budget = std::max<int64_t>(0, target_bitrate_ - other);
-    const int limit = video_bitrate_limit_bps_;
+    const int limit = video_bitrate_limit_bps_.load(std::memory_order_acquire);
     if (limit > 0) video_budget = std::min<int64_t>(video_budget, limit);
     const int64_t share = video_budget / std::max(1, videos);
     for (const auto &item : stream_senders_) {

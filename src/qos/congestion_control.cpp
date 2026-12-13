@@ -17,6 +17,8 @@ constexpr int64_t kLossUpdateInterval = 1000;
 // Increasing this factor will result in lower delays in cases of bitrate
 // overshoots from the encoder.
 constexpr float kDefaultPaceMultiplier = 2.5f;
+constexpr float kRelayPaceMultiplier = 1.5f;
+constexpr double kRelayPacingCapMultiplier = 1.12;
 
 }  // namespace
 
@@ -265,8 +267,15 @@ void CongestionControl::OnVideoSendPaused(bool paused, Timestamp /*at_time*/) {
   if (paused) pending_relay_probe_.reset();
 }
 
-void CongestionControl::SetMaxTotalAllocatedBitrate(DataRate bitrate) {
+NetworkControlUpdate CongestionControl::SetMaxTotalAllocatedBitrate(
+    DataRate bitrate, Timestamp at_time) {
+  max_total_allocated_bitrate_ = bitrate;
   probe_controller_->SetMaxTotalAllocatedBitrate(bitrate);
+  NetworkControlUpdate update;
+  if (at_time.IsFinite() && last_loss_based_target_rate_ > DataRate::Zero()) {
+    update.pacer_config = GetPacingRates(at_time);
+  }
+  return update;
 }
 
 void CongestionControl::UpdatePacketLoss(Timestamp at_time) {
@@ -572,8 +581,18 @@ PacerConfig CongestionControl::GetPacingRates(Timestamp at_time) const {
   // Keep the WebRTC default multiplier for the whole session. The delay-based
   // estimator still reacts to the larger bursts, and the admission guard above
   // still bounds the queue when the path is genuinely saturated.
-  const DataRate pacing_rate =
-      last_loss_based_target_rate_ * kDefaultPaceMultiplier;
+  DataRate pacing_rate =
+      last_loss_based_target_rate_ *
+      (relay_path_ ? kRelayPaceMultiplier : kDefaultPaceMultiplier);
+  if (relay_path_ && max_total_allocated_bitrate_ > DataRate::Zero()) {
+    const DataRate relay_cap =
+        max_total_allocated_bitrate_ * kRelayPacingCapMultiplier;
+    const DataRate floor_rate =
+        min_data_rate_.IsFinite() && min_data_rate_ > DataRate::Zero()
+            ? min_data_rate_
+            : DataRate::BitsPerSec(300000);
+    pacing_rate = std::min(pacing_rate, std::max(relay_cap, floor_rate));
+  }
   const DataRate padding_rate =
       last_loss_base_state_ == LossBasedState::kIncreaseUsingPadding
           ? last_pushback_target_rate_

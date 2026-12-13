@@ -1,6 +1,7 @@
 #include "io_statistics.h"
 
 #include <cmath>
+#include <limits>
 
 #include "log.h"
 
@@ -57,7 +58,6 @@ void IOStatistics::Process() {
     // Compute per-stream loss using exact mod-65536 RTP sequence deltas.
     const uint32_t video_loss_cnt = video_rtp_pkt_loss_cnt_.exchange(0);
     const uint32_t audio_loss_cnt = audio_rtp_pkt_loss_cnt_.exchange(0);
-    const uint32_t data_loss_cnt = data_rtp_pkt_loss_cnt_.exchange(0);
 
     expected_video_inbound_rtp_pkt_cnt_ = 0;
     video_rtp_pkt_loss_rate_ = 0.0f;
@@ -106,26 +106,33 @@ void IOStatistics::Process() {
     }
 
     expected_data_inbound_rtp_pkt_cnt_ = 0;
+    uint32_t data_loss_cnt = 0;
     data_rtp_pkt_loss_rate_ = 0.0f;
-    if (data_seq_initialized_.load(std::memory_order_acquire)) {
-      current_period_last_received_data_rtp_pkt_seq_ =
-          last_received_data_rtp_pkt_seq_.load(std::memory_order_relaxed);
-      if (has_previous_data_period_seq_) {
-        const uint16_t delta = static_cast<uint16_t>(
-            current_period_last_received_data_rtp_pkt_seq_ -
-            previous_period_last_received_data_rtp_pkt_seq_);
-        if (delta > 0 && delta < 32768) {
-          expected_data_inbound_rtp_pkt_cnt_ = delta;
-          data_rtp_pkt_loss_rate_ = static_cast<float>(data_loss_cnt) /
-                                    static_cast<float>(delta);
-          if (data_rtp_pkt_loss_rate_ > 1.0f) {
-            data_rtp_pkt_loss_rate_ = 1.0f;
+    {
+      std::lock_guard<std::mutex> data_lock(data_loss_mutex_);
+      for (auto& entry : data_ssrc_states_) {
+        DataSsrcLossState& state = entry.second;
+        const uint32_t ssrc_loss = state.loss_cnt;
+        state.loss_cnt = 0;
+        if (state.has_prev_period_seq) {
+          const uint16_t delta =
+              static_cast<uint16_t>(state.last_seq - state.prev_period_seq);
+          if (delta > 0 && delta < 32768) {
+            expected_data_inbound_rtp_pkt_cnt_ += static_cast<uint32_t>(delta);
+            data_loss_cnt += ssrc_loss;
           }
         }
+        state.prev_period_seq = state.last_seq;
+        state.has_prev_period_seq = true;
       }
-      previous_period_last_received_data_rtp_pkt_seq_ =
-          current_period_last_received_data_rtp_pkt_seq_;
-      has_previous_data_period_seq_ = true;
+    }
+    if (expected_data_inbound_rtp_pkt_cnt_ > 0) {
+      data_rtp_pkt_loss_rate_ =
+          static_cast<float>(data_loss_cnt) /
+          static_cast<float>(expected_data_inbound_rtp_pkt_cnt_);
+      if (data_rtp_pkt_loss_rate_ > 1.0f) {
+        data_rtp_pkt_loss_rate_ = 1.0f;
+      }
     }
 
     if (io_report_callback_) {
@@ -284,27 +291,36 @@ void IOStatistics::UpdateDataOutboundBytes(uint32_t bytes) {
 }
 
 void IOStatistics::UpdateDataPacketLossCount(uint16_t seq_num) {
-  const uint16_t HALF_SEQ_RANGE =
-      (std::numeric_limits<uint16_t>::max() / 2) + 1;  // 32768
-  uint16_t last_d_seq = last_received_data_rtp_pkt_seq_.load();
+  UpdateDataPacketLossCount(0, seq_num);
+}
 
-  if (!data_seq_initialized_.load(std::memory_order_acquire)) {
-    last_received_data_rtp_pkt_seq_.store(seq_num, std::memory_order_relaxed);
-    data_seq_initialized_.store(true, std::memory_order_release);
+void IOStatistics::UpdateDataPacketLossCount(uint32_t ssrc, uint16_t seq_num) {
+  constexpr uint16_t kHalfSeqRange =
+      (std::numeric_limits<uint16_t>::max() / 2) + 1;  // 32768
+  constexpr size_t kMaxTrackedDataSsrcs = 64;
+  std::lock_guard<std::mutex> lock(data_loss_mutex_);
+  auto it = data_ssrc_states_.find(ssrc);
+  if (it == data_ssrc_states_.end()) {
+    if (data_ssrc_states_.size() >= kMaxTrackedDataSsrcs) {
+      return;
+    }
+    DataSsrcLossState state;
+    state.last_seq = seq_num;
+    data_ssrc_states_.emplace(ssrc, state);
     return;
   }
-
-  uint16_t diff = seq_num - last_d_seq;
+  DataSsrcLossState& state = it->second;
+  const uint16_t diff = static_cast<uint16_t>(seq_num - state.last_seq);
   if (diff == 0) {
     return;
-  } else if (diff < HALF_SEQ_RANGE) {
+  } else if (diff < kHalfSeqRange) {
     if (diff > 1) {
-      data_rtp_pkt_loss_cnt_ += diff - 1;
+      state.loss_cnt += static_cast<uint32_t>(diff - 1);
     }
-    last_received_data_rtp_pkt_seq_.store(seq_num);
+    state.last_seq = seq_num;
   } else {
-    if (data_rtp_pkt_loss_cnt_ > 0) {
-      data_rtp_pkt_loss_cnt_--;
+    if (state.loss_cnt > 0) {
+      --state.loss_cnt;
     }
   }
 }

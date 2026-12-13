@@ -42,6 +42,23 @@ inline int ClampEncoderTargetBitrate(int bitrate, int max_bitrate) {
   return std::min(bitrate, max_bitrate);
 }
 
+inline int EffectiveEncoderMaxBitrate(
+    int video_bitrate_limit_bps,
+    int default_max_bitrate = kDefaultMaxEncoderBitrateBps) {
+  const int fallback =
+      default_max_bitrate > 0 ? default_max_bitrate
+                              : kDefaultMaxEncoderBitrateBps;
+  if (video_bitrate_limit_bps <= 0) {
+    return fallback;
+  }
+  // Reserve 1.25x headroom so hardware PeakConstrainedVBR encoders whose
+  // actual output undershoots MeanBitRate by ~25% retain sharpness near the
+  // relay cap without letting low-fps compensation spike to 7-9 Mbps bursts.
+  const int64_t capped = static_cast<int64_t>(video_bitrate_limit_bps) * 5 / 4;
+  return static_cast<int>(
+      std::min<int64_t>(capped, static_cast<int64_t>(fallback)));
+}
+
 inline int EncoderPeakBitrate(int target_bitrate, int max_bitrate) {
   const int64_t peak_bitrate =
       static_cast<int64_t>(target_bitrate) *

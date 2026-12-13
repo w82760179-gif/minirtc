@@ -849,6 +849,35 @@ int WmfAv1Encoder::SetTargetBitrate(int bitrate) {
   });
 }
 
+int WmfAv1Encoder::SetMaxBitrate(int max_bitrate) {
+  if (max_bitrate <= 0) return -1;
+  return impl_->worker_.Call([&] {
+    if (impl_->config_.max_bitrate == max_bitrate) return 0;
+    impl_->config_.max_bitrate = max_bitrate;
+    const int clamped_target = ClampEncoderTargetBitrate(
+        impl_->config_.init_bitrate, impl_->config_.max_bitrate);
+    impl_->config_.init_bitrate = clamped_target;
+    impl_->config_.average_bitrate = clamped_target;
+    if (impl_->fallback_) {
+      impl_->fallback_->SetMaxBitrate(max_bitrate);
+      return impl_->fallback_->SetTargetBitrate(clamped_target);
+    }
+    if (!impl_->api_) return 0;
+    const HRESULT hr = impl_->ApplyHardwareBitrate(/*force=*/true);
+    LOG_INFO(
+        "Media Foundation hardware AV1 max_bitrate updated: {} bps "
+        "(target={} bps)",
+        max_bitrate, clamped_target);
+    if (hr != S_OK &&
+        (impl_->applied_bitrate_ <= 0 ||
+         std::abs(clamped_target - impl_->applied_bitrate_) >=
+             impl_->applied_bitrate_ / 5)) {
+      impl_->reconfigure_ = true;
+    }
+    return 0;
+  });
+}
+
 int WmfAv1Encoder::SetTargetFrameRate(int frame_rate) {
   if (frame_rate <= 0 || frame_rate > 240) return -1;
   return impl_->worker_.Call([&] {

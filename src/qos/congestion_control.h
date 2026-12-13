@@ -44,7 +44,8 @@ class CongestionControl {
   void OnProbeCompleted(int cluster_id, int sent_packets, Timestamp at_time);
   void OnProbeAborted(int cluster_id, Timestamp at_time, const char* reason);
   void OnVideoSendPaused(bool paused, Timestamp at_time);
-  void SetMaxTotalAllocatedBitrate(DataRate bitrate);
+  NetworkControlUpdate SetMaxTotalAllocatedBitrate(
+      DataRate bitrate, Timestamp at_time = Timestamp::MinusInfinity());
 
   NetworkControlUpdate SetRelayPath(bool relay_path, Timestamp at_time,
                                     bool route_changed = false);
@@ -76,6 +77,7 @@ class CongestionControl {
   DataRate min_target_rate_ = DataRate::Zero();
   DataRate min_data_rate_ = DataRate::Zero();
   DataRate max_data_rate_ = DataRate::PlusInfinity();
+  DataRate max_total_allocated_bitrate_ = DataRate::Zero();
   std::optional<DataRate> starting_rate_;
 
   Timestamp next_loss_update_ = Timestamp::MinusInfinity();

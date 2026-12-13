@@ -14,6 +14,7 @@
 #include <mutex>
 #include <optional>
 #include <thread>
+#include <unordered_map>
 
 namespace minirtc {
 
@@ -60,6 +61,7 @@ class IOStatistics {
   void UpdateDataInboundBytes(uint32_t bytes);
   void UpdateDataOutboundBytes(uint32_t bytes);
   void UpdateDataPacketLossCount(uint16_t seq_num);
+  void UpdateDataPacketLossCount(uint32_t ssrc, uint16_t seq_num);
 
   void RecordRtt(double rtt_ms);
   std::optional<double> TakeRttMs();
@@ -106,12 +108,15 @@ class IOStatistics {
   uint16_t expected_audio_inbound_rtp_pkt_cnt_ = 0;
   std::atomic<uint32_t> data_inbound_bytes_ = 0;
   std::atomic<uint32_t> data_outbound_bytes_ = 0;
-  std::atomic<bool> data_seq_initialized_{false};
-  std::atomic<uint16_t> last_received_data_rtp_pkt_seq_ = 0;
-  bool has_previous_data_period_seq_ = false;
-  uint16_t current_period_last_received_data_rtp_pkt_seq_ = 0;
-  uint16_t previous_period_last_received_data_rtp_pkt_seq_ = 0;
-  uint16_t expected_data_inbound_rtp_pkt_cnt_ = 0;
+  struct DataSsrcLossState {
+    uint16_t last_seq = 0;
+    bool has_prev_period_seq = false;
+    uint16_t prev_period_seq = 0;
+    uint32_t loss_cnt = 0;
+  };
+  std::mutex data_loss_mutex_;
+  std::unordered_map<uint32_t, DataSsrcLossState> data_ssrc_states_;
+  uint32_t expected_data_inbound_rtp_pkt_cnt_ = 0;
   std::atomic<uint32_t> total_inbound_bytes_ = 0;
   std::atomic<uint32_t> total_outbound_bytes_ = 0;
 
@@ -125,7 +130,6 @@ class IOStatistics {
 
   std::atomic<uint32_t> video_rtp_pkt_loss_cnt_ = 0;
   std::atomic<uint32_t> audio_rtp_pkt_loss_cnt_ = 0;
-  std::atomic<uint32_t> data_rtp_pkt_loss_cnt_ = 0;
 
   uint32_t video_inbound_bitrate_ = 0;
   uint32_t video_outbound_bitrate_ = 0;
